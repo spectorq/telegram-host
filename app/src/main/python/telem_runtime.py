@@ -406,10 +406,11 @@ def install_pure_python_package(
             req_w = urllib.request.Request(whl_url, headers={"User-Agent": "TeleM-Host/2.0"})
             with urllib.request.urlopen(req_w, timeout=45, context=ctx) as wresp, open(tmp_path, "wb") as wf:
                 shutil.copyfileobj(wresp, wf)
+            real_root = os.path.realpath(site_packages_dir)
             with zipfile.ZipFile(tmp_path, "r") as zf:
                 for member in zf.infolist():
-                    dest = os.path.realpath(os.path.join(site_packages_dir, member.filename))
-                    if not dest.startswith(os.path.realpath(site_packages_dir)):
+                    dest = os.path.realpath(os.path.join(real_root, member.filename))
+                    if dest != real_root and not dest.startswith(real_root + os.sep):
                         raise ValueError(f"Unsafe wheel path: {member.filename}")
                 zf.extractall(site_packages_dir)
             logs.append(f"✓ Установлен {pkg_name}=={version}")

@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.model.BotRunState
 import com.example.core.model.BotRuntimeSnapshot
+import com.example.core.model.EngineMode
 import com.example.core.model.EventTone
 import com.example.core.model.TelemetrySnapshot
 import com.example.data.db.BotProfileEntity
@@ -153,7 +154,11 @@ fun HomeDashboardScreen(
                 BotRunState.RUNNING -> "Ваши боты работают стабильно"
                 BotRunState.RESTARTING -> runtime.statusDetail
                 BotRunState.ERROR -> runtime.statusDetail
-                BotRunState.STARTING -> "Инициализация Python 3.11"
+                BotRunState.STARTING -> if (activeBot?.engineMode == EngineMode.TERMUX_BRIDGE) {
+                    "Запуск через Termux…"
+                } else {
+                    "Инициализация Python 3.11"
+                }
                 BotRunState.STOPPED -> if (activeBot != null) "Готов к запуску в живой папке" else "Добавьте папку бота"
             }
             GlassSurfaceCard(

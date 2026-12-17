@@ -92,17 +92,15 @@ class GeminiAgentOrchestrator(
                     val url =
                         "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100$tokenPart&key=${URLEncoder.encode(cleanKey, "UTF-8")}"
                     val request = Request.Builder().url(url).get().build()
-                    val bodyStr = client.newCall(request).execute().use { resp ->
-                        val text = resp.body?.string().orEmpty()
-                        if (!resp.isSuccessful) {
-                            error(extractApiError(text, resp.code))
-                        }
-                        text
+                    val (httpCode, bodyStr) = executeCancellable(request)
+                    if (httpCode !in 200..299) {
+                        error(extractApiError(bodyStr, httpCode))
                     }
-                    val root = json.parseToJsonElement(bodyStr).jsonObject
+                    val root = runCatching { json.parseToJsonElement(bodyStr).jsonObject }.getOrNull()
+                        ?: error("Некорректный JSON-ответ Gemini API ($httpCode)")
                     val modelsArr = root["models"]?.jsonArray.orEmpty()
                     for (elem in modelsArr) {
-                        val obj = elem.jsonObject
+                        val obj = runCatching { elem.jsonObject }.getOrNull() ?: continue
                         val rawName = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
                         if (rawName.isBlank()) continue
                         val id = rawName.removePrefix("models/")
@@ -153,60 +151,78 @@ class GeminiAgentOrchestrator(
         val proposedPatches = mutableListOf<ProposedPatchPayload>()
 
         val contents = mutableListOf<JsonObject>()
-        val trimmedHistory = historyItems.takeLast(14)
-        val photoIndices = trimmedHistory.mapIndexedNotNull { idx, item ->
+        val rawTail = historyItems.takeLast(14).toMutableList()
+        // Gemini API requires the first turn in contents to be 'user'
+        while (rawTail.isNotEmpty() && rawTail.first().first != "user") {
+            rawTail.removeAt(0)
+        }
+        val photoIndices = rawTail.mapIndexedNotNull { idx, item ->
             if (item.third.isNotBlank() && File(item.third).exists()) idx else null
         }.takeLast(2).toSet()
 
-        trimmedHistory.forEachIndexed { idx, (role, text, histPhotoPath) ->
+        // Normalize consecutive turns of the same role so user/model always alternate cleanly
+        val normalizedPartsByTurn = mutableListOf<Pair<String, MutableList<JsonObject>>>()
+        rawTail.forEachIndexed { idx, (rawRole, text, histPhotoPath) ->
+            val role = if (rawRole == "user") "user" else "model"
             val includePhoto = idx in photoIndices
-            if (text.isNotBlank() || includePhoto) {
-                contents.add(
-                    buildJsonObject {
-                        put("role", if (role == "user") "user" else "model")
-                        put("parts", buildJsonArray {
-                            if (includePhoto) {
-                                encodeFileBase64(histPhotoPath)?.let { (mime, b64) ->
-                                    add(buildJsonObject {
-                                        put("inline_data", buildJsonObject {
-                                            put("mime_type", mime)
-                                            put("data", b64)
-                                        })
-                                    })
-                                }
-                            }
-                            if (text.isNotBlank()) {
-                                add(buildJsonObject { put("text", text) })
-                            }
+            val parts = mutableListOf<JsonObject>()
+            if (includePhoto) {
+                encodeFileBase64(histPhotoPath)?.let { (mime, b64) ->
+                    parts.add(buildJsonObject {
+                        put("inline_data", buildJsonObject {
+                            put("mime_type", mime)
+                            put("data", b64)
                         })
-                    }
-                )
+                    })
+                }
+            }
+            if (text.isNotBlank()) {
+                parts.add(buildJsonObject { put("text", text) })
+            }
+            if (parts.isNotEmpty()) {
+                val last = normalizedPartsByTurn.lastOrNull()
+                if (last != null && last.first == role) {
+                    last.second.addAll(parts)
+                } else {
+                    normalizedPartsByTurn.add(role to parts)
+                }
             }
         }
 
         val effectivePrompt = userPrompt.ifBlank {
             if (!attachmentPath.isNullOrBlank()) "Посмотри это изображение и помоги по проекту." else ""
         }
-        contents.add(
-            buildJsonObject {
-                put("role", "user")
-                put("parts", buildJsonArray {
-                    if (!attachmentPath.isNullOrBlank()) {
-                        encodeFileBase64(attachmentPath)?.let { (mime, b64) ->
-                            add(buildJsonObject {
-                                put("inline_data", buildJsonObject {
-                                    put("mime_type", mime)
-                                    put("data", b64)
-                                })
-                            })
-                        }
-                    }
-                    if (effectivePrompt.isNotBlank()) {
-                        add(buildJsonObject { put("text", effectivePrompt) })
-                    }
+        val currentParts = mutableListOf<JsonObject>()
+        if (!attachmentPath.isNullOrBlank()) {
+            encodeFileBase64(attachmentPath)?.let { (mime, b64) ->
+                currentParts.add(buildJsonObject {
+                    put("inline_data", buildJsonObject {
+                        put("mime_type", mime)
+                        put("data", b64)
+                    })
                 })
             }
-        )
+        }
+        if (effectivePrompt.isNotBlank()) {
+            currentParts.add(buildJsonObject { put("text", effectivePrompt) })
+        }
+        if (currentParts.isNotEmpty()) {
+            val last = normalizedPartsByTurn.lastOrNull()
+            if (last != null && last.first == "user") {
+                last.second.addAll(currentParts)
+            } else {
+                normalizedPartsByTurn.add("user" to currentParts)
+            }
+        }
+
+        normalizedPartsByTurn.forEach { (role, turnParts) ->
+            contents.add(
+                buildJsonObject {
+                    put("role", role)
+                    put("parts", JsonArray(turnParts))
+                }
+            )
+        }
 
         val systemInstruction = buildSystemPrompt(projectDir, entryFile)
         val toolsArray = buildToolsDeclaration()

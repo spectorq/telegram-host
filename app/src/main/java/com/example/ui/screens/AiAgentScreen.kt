@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -212,21 +213,6 @@ fun AiAgentScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                        },
-                        trailingIcon = if (sessions.size > 1) {
-                            {
-                                Icon(
-                                    AppIcons.Close,
-                                    contentDescription = "Удалить чат",
-                                    modifier = Modifier
-                                        .size(14.dp)
-                                        .let { mod ->
-                                            mod
-                                        }
-                                )
-                            }
-                        } else {
-                            null
                         },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = TeleMColors.AmberPrimary.copy(alpha = 0.24f),
@@ -755,7 +741,12 @@ private fun GeminiKeySettingsDialog(
         containerColor = TeleMColors.CardSurfaceElevated,
         title = { Text("Gemini API и Модели", color = TeleMColors.TextPrimary, fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
                     text = "Текущий ключ: $maskedKey (шифруется через Android Keystore).",
                     style = MaterialTheme.typography.bodySmall,
@@ -835,10 +826,11 @@ private fun GeminiKeySettingsDialog(
                         ),
                         modifier = Modifier.fillMaxWidth()
                     )
+                    val listHeight = (filteredModels.size * 60).coerceIn(64, 210).dp
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 220.dp),
+                            .height(listHeight),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         items(filteredModels, key = { it.id }) { item ->

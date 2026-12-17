@@ -200,6 +200,7 @@ class TeleMHostViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             settingsRepo.setActiveBotId(botId)
             _browseSubPath.value = ""
+            _filePreview.value = null
         }
     }
 
@@ -244,10 +245,15 @@ class TeleMHostViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun deleteBot(botId: Long) {
         viewModelScope.launch {
-            if (runtimeState.value.activeBotId == botId && runtimeState.value.state == BotRunState.RUNNING) {
+            val st = runtimeState.value.state
+            if (runtimeState.value.activeBotId == botId &&
+                (st == BotRunState.RUNNING || st == BotRunState.STARTING || st == BotRunState.RESTARTING)
+            ) {
                 BotHostForegroundService.stopBot(app)
             }
             botRepo.deleteBot(botId)
+            _browseSubPath.value = ""
+            _filePreview.value = null
             if (settings.value.activeBotId == botId) {
                 settingsRepo.setActiveBotId(null)
             }
@@ -413,8 +419,12 @@ class TeleMHostViewModel(application: Application) : AndroidViewModel(applicatio
                 }
 
                 if (backend == TerminalBackend.TERMUX) {
-                    if (trimmed.startsWith("cd ")) {
-                        val arg = trimmed.removePrefix("cd ").trim().trim('\'', '"')
+                    if (trimmed == "cd" || trimmed.startsWith("cd ")) {
+                        val arg = if (trimmed == "cd") {
+                            Environment.getExternalStorageDirectory().absolutePath
+                        } else {
+                            trimmed.removePrefix("cd ").trim().trim('\'', '"')
+                        }
                         val target = if (File(arg).isAbsolute) File(arg).canonicalFile else File(cwd, arg).canonicalFile
                         if (target.exists() && target.isDirectory) {
                             _terminalWorkingDir.value = target.canonicalPath
@@ -492,6 +502,23 @@ class TeleMHostViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun refreshInstalledPackages() {
         viewModelScope.launch(Dispatchers.IO) {
+            if (_terminalBackend.value == TerminalBackend.TERMUX) {
+                val res = TermuxBridgeManager.runTerminalCommandInTermux(
+                    context = app,
+                    rawCommand = "pip list --format=json",
+                    workingDir = _terminalWorkingDir.value,
+                    openSession = false
+                )
+                if (res.ok) {
+                    val parsed = runCatching {
+                        json.decodeFromString<List<PythonPackageInfo>>(res.output.trim())
+                    }.getOrNull()
+                    if (parsed != null) {
+                        _installedPackages.value = parsed.sortedBy { it.name.lowercase() }
+                        return@launch
+                    }
+                }
+            }
             _installedPackages.value = pythonManager.listInstalledPackages()
         }
     }
@@ -532,7 +559,11 @@ class TeleMHostViewModel(application: Application) : AndroidViewModel(applicatio
                 _activeSessionId.value = sid
             }
             if (recentErrors.isNotBlank()) {
-                sendAiMessage("Посмотри последние логи ошибок и файлы проекта, найди причину и предложи точное исправление:\n```\n$recentErrors\n```")
+                if (_isAgentThinking.value) {
+                    _effects.emit(UiEffect.ShowMessage("AI сейчас занят — дождитесь ответа или нажмите «Стоп»"))
+                } else {
+                    sendAiMessage("Посмотри последние логи ошибок и файлы проекта, найди причину и предложи точное исправление:\n```\n$recentErrors\n```")
+                }
             }
         }
     }
@@ -728,37 +759,44 @@ class TeleMHostViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private val applyingPatchIds = mutableSetOf<Long>()
+
     fun approvePatchMessage(message: AiChatMessageEntity, restartAfter: Boolean = false) {
+        if (message.patchStatus != PatchStatus.PENDING || !applyingPatchIds.add(message.id)) return
         viewModelScope.launch {
-            val bot = activeBot.value
-            val effectiveDir = bot?.projectDir ?: Environment.getExternalStorageDirectory().absolutePath
-            val payload = runCatching {
-                json.decodeFromString<ProposedPatchPayload>(message.patchPayloadJson)
-            }.getOrNull() ?: return@launch
+            try {
+                val bot = activeBot.value
+                val effectiveDir = bot?.projectDir ?: Environment.getExternalStorageDirectory().absolutePath
+                val payload = runCatching {
+                    json.decodeFromString<ProposedPatchPayload>(message.patchPayloadJson)
+                }.getOrNull() ?: return@launch
 
-            if (payload.actionType == "terminal_command") {
-                botRepo.updatePatchStatus(message.id, PatchStatus.APPLIED)
-                runTerminalCommand(payload.terminalCommand)
-                _effects.emit(UiEffect.ShowMessage("Команда запущена в терминале"))
-                return@launch
-            }
+                if (payload.actionType == "terminal_command") {
+                    botRepo.updatePatchStatus(message.id, PatchStatus.APPLIED)
+                    runTerminalCommand(payload.terminalCommand)
+                    _effects.emit(UiEffect.ShowMessage("Команда запущена в терминале"))
+                    return@launch
+                }
 
-            val res = aiOrchestrator.applyApprovedPatch(effectiveDir, payload)
-            res.onSuccess { msg ->
-                botRepo.updatePatchStatus(message.id, PatchStatus.APPLIED)
-                val eventLabel = if (payload.actionType == "create_device_file") {
-                    "Создан файл ${payload.relativePath}"
-                } else {
-                    "Изменения в ${payload.relativePath} сохранены"
+                val res = aiOrchestrator.applyApprovedPatch(effectiveDir, payload)
+                res.onSuccess { msg ->
+                    botRepo.updatePatchStatus(message.id, PatchStatus.APPLIED)
+                    val eventLabel = if (payload.actionType == "create_device_file") {
+                        "Создан файл ${payload.relativePath}"
+                    } else {
+                        "Изменения в ${payload.relativePath} сохранены"
+                    }
+                    botRepo.logEvent(eventLabel, EventTone.WARNING)
+                    if (bot != null) refreshLiveFiles()
+                    _effects.emit(UiEffect.ShowMessage(msg))
+                    if (restartAfter && bot != null) {
+                        restartActiveBot()
+                    }
+                }.onFailure { err ->
+                    _effects.emit(UiEffect.ShowMessage("Не удалось применить: ${err.message}"))
                 }
-                botRepo.logEvent(eventLabel, EventTone.WARNING)
-                if (bot != null) refreshLiveFiles()
-                _effects.emit(UiEffect.ShowMessage(msg))
-                if (restartAfter && bot != null) {
-                    restartActiveBot()
-                }
-            }.onFailure { err ->
-                _effects.emit(UiEffect.ShowMessage("Не удалось применить: ${err.message}"))
+            } finally {
+                applyingPatchIds.remove(message.id)
             }
         }
     }

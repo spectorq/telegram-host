@@ -72,8 +72,7 @@ class SystemTelemetrySampler {
 
     private fun sampleCpuPercent(): Float {
         val nowWall = System.nanoTime()
-        val nowCpu = Debug.threadCpuTimeNanos().takeIf { it > 0 }
-            ?: (Process.getElapsedCpuTime() * 1_000_000L)
+        val nowCpu = Process.getElapsedCpuTime() * 1_000_000L
         if (lastWallTimeNs <= 0L || lastCpuTimeNs <= 0L) {
             lastWallTimeNs = nowWall
             lastCpuTimeNs = nowCpu

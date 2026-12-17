@@ -96,6 +96,7 @@ data class ProjectFileItem(
     val lastModifiedMillis: Long
 )
 
+@Serializable
 data class PythonPackageInfo(
     val name: String,
     val version: String

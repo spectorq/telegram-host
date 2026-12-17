@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Environment
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
@@ -39,6 +40,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
@@ -112,7 +116,9 @@ class BotHostForegroundService : Service() {
             val intent = Intent(context, BotHostForegroundService::class.java).apply {
                 action = ACTION_STOP_BOT
             }
-            context.startService(intent)
+            runCatching {
+                context.startService(intent)
+            }
         }
 
         fun restartBot(context: Context) {
@@ -132,8 +138,10 @@ class BotHostForegroundService : Service() {
     private lateinit var database: TeleMDatabase
     private val telemetrySampler = SystemTelemetrySampler()
 
+    private val lifecycleMutex = Mutex()
     private var wakeLock: PowerManager.WakeLock? = null
     private var runnerJob: Job? = null
+    private var restartJob: Job? = null
     private var telemetryJob: Job? = null
 
     @Volatile
@@ -162,27 +170,42 @@ class BotHostForegroundService : Service() {
                 currentMaxRetries = intent.getIntExtra(EXTRA_MAX_RETRIES, 5).coerceIn(0, 20)
                 if (botId > 0L) {
                     currentBotId = botId
+                    restartJob?.cancel()
                     promoteToForeground(
                         title = getString(R.string.notification_bot_running_title),
                         subtitle = "Подготовка среды запуска…"
                     )
-                    launchBot(botId)
+                    _runtimeState.value = _runtimeState.value.copy(
+                        state = BotRunState.STARTING,
+                        activeBotId = botId,
+                        statusDetail = "Подготовка среды запуска…"
+                    )
+                    serviceScope.launch {
+                        lifecycleMutex.withLock {
+                            stopRequestedByUser = true
+                            stopRunningProcessGracefully()
+                            launchBotLocked(botId)
+                        }
+                    }
                 }
             }
 
             ACTION_STOP_BOT -> {
                 stopRequestedByUser = true
+                restartJob?.cancel()
                 serviceScope.launch {
-                    stopRunningProcessGracefully()
-                    releaseWakeLock()
-                    _runtimeState.value = _runtimeState.value.copy(
-                        state = BotRunState.STOPPED,
-                        startedAtMillis = 0L,
-                        statusDetail = "Остановлен пользователем"
-                    )
-                    recordRecentEvent("Бот остановлен пользователем", EventTone.WARNING)
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    lifecycleMutex.withLock {
+                        stopRunningProcessGracefully()
+                        releaseWakeLock()
+                        _runtimeState.value = _runtimeState.value.copy(
+                            state = BotRunState.STOPPED,
+                            startedAtMillis = 0L,
+                            statusDetail = "Остановлен пользователем"
+                        )
+                        recordRecentEvent("Бот остановлен пользователем", EventTone.WARNING)
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
                 }
             }
 
@@ -193,11 +216,14 @@ class BotHostForegroundService : Service() {
                         title = getString(R.string.notification_bot_restarting_title),
                         subtitle = "Перезапуск скрипта…"
                     )
-                    serviceScope.launch {
-                        stopRequestedByUser = true
-                        stopRunningProcessGracefully()
-                        delay(400)
-                        launchBot(targetId)
+                    restartJob?.cancel()
+                    restartJob = serviceScope.launch {
+                        lifecycleMutex.withLock {
+                            stopRequestedByUser = true
+                            stopRunningProcessGracefully()
+                            delay(350)
+                            launchBotLocked(targetId)
+                        }
                     }
                 }
             }
@@ -205,8 +231,7 @@ class BotHostForegroundService : Service() {
         return START_STICKY
     }
 
-    private fun launchBot(botId: Long) {
-        runnerJob?.cancel()
+    private fun launchBotLocked(botId: Long) {
         stopRequestedByUser = false
 
         runnerJob = serviceScope.launch {
@@ -374,8 +399,12 @@ class BotHostForegroundService : Service() {
         if (currentKeepWakeLock) acquireWakeLock() else releaseWakeLock()
         telemetrySampler.resetSessionTraffic()
 
-        val logFile = File(bot.projectDir, ".telem_termux.log")
-        val pidFile = File(bot.projectDir, ".telem_termux.pid")
+        val ipcDir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            "TeleM-Host/.termux_ipc"
+        ).apply { mkdirs() }
+        val logFile = File(ipcDir, "bot_${bot.id}.log")
+        val pidFile = File(ipcDir, "bot_${bot.id}.pid")
         activeTermuxPidFile = pidFile.absolutePath
         activeTermuxWorkDir = bot.projectDir
 
@@ -496,7 +525,13 @@ class BotHostForegroundService : Service() {
                     )
                 }
 
-                if (exitCode != null) break
+                if (exitCode != null) {
+                    val trailing = partialBuf.trimEnd('\r')
+                    if (trailing.isNotBlank() && !trailing.startsWith(exitMarker)) {
+                        appendExternalLog(LogLevel.INFO, trailing)
+                    }
+                    break
+                }
                 delay(500)
             }
 
@@ -544,7 +579,7 @@ class BotHostForegroundService : Service() {
     }
 
     private suspend fun stopRunningProcessGracefully() {
-        runnerJob?.cancel()
+        val previousJob = runnerJob
         val termuxPid = activeTermuxPidFile
         val termuxDir = activeTermuxWorkDir
         if (!termuxPid.isNullOrBlank() && !termuxDir.isNullOrBlank()) {
@@ -567,6 +602,11 @@ class BotHostForegroundService : Service() {
                 delay(120)
             }
         }
+        previousJob?.cancel()
+        withTimeoutOrNull(1_500L) {
+            previousJob?.join()
+        }
+        runnerJob = null
     }
 
     private suspend fun recordRecentEvent(title: String, tone: EventTone) {
@@ -650,12 +690,22 @@ class BotHostForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val restartPending = PendingIntent.getService(
-            this,
-            2,
-            Intent(this, BotHostForegroundService::class.java).apply { action = ACTION_RESTART_BOT },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val restartIntent = Intent(this, BotHostForegroundService::class.java).apply { action = ACTION_RESTART_BOT }
+        val restartPending = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(
+                this,
+                2,
+                restartIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        } else {
+            PendingIntent.getService(
+                this,
+                2,
+                restartIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
 
         return NotificationCompat.Builder(this, CHANNEL_BOT_STATUS)
             .setSmallIcon(R.drawable.ic_stat_mandarin)
@@ -697,7 +747,24 @@ class BotHostForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        serviceScope.launch { stopRunningProcessGracefully() }
+        stopRequestedByUser = true
+        restartJob?.cancel()
+        runnerJob?.cancel()
+        if (pythonManager.isBotRunning()) {
+            pythonManager.requestGracefulStop()
+        }
+        val termuxPid = activeTermuxPidFile
+        val termuxDir = activeTermuxWorkDir
+        if (!termuxPid.isNullOrBlank() && !termuxDir.isNullOrBlank()) {
+            TermuxBridgeManager.sendTermuxCommandIntent(
+                context = applicationContext,
+                bashScript = TermuxBridgeManager.buildBotStopScript(termuxPid),
+                workingDir = termuxDir,
+                background = true
+            )
+            activeTermuxPidFile = null
+            activeTermuxWorkDir = null
+        }
         releaseWakeLock()
         telemetryJob?.cancel()
         serviceScope.cancel()
