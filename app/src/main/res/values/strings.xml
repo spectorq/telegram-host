@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">TeleM - Host</string>
+    <string name="host_service_label">TeleM - Host</string>
+    <string name="notification_channel_bot_name">Статус работы бота</string>
+    <string name="notification_channel_bot_desc">Постоянное уведомление для фоновой работы Telegram-бота</string>
+    <string name="notification_channel_alerts_name">События и перезапуски</string>
+    <string name="notification_channel_alerts_desc">Уведомления о сбоях и автоматических перезапусках</string>
+    <string name="notification_bot_running_title">Бот включен ✅</string>
+    <string name="notification_bot_restarting_title">Перезапуск бота…</string>
+</resources>

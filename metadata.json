@@ -1,0 +1,6 @@
+{
+  "name": "TeleM - Host",
+  "description": "Android hosting control panel for Telegram Python bots with live folder execution, background survival, interactive Terminal, ZIP export, and Gemini AI Agent.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
