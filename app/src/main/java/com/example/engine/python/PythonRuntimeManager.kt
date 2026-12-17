@@ -109,6 +109,19 @@ class PythonRuntimeManager(private val context: Context) {
         }.getOrElse { "Ошибка запуска Python: ${it.message}" }
     }
 
+    fun executePythonModule(moduleName: String, moduleArgs: List<String>, cwd: String): String {
+        return runCatching {
+            val argsJson = json.encodeToString(kotlinx.serialization.builtins.ListSerializer(kotlinx.serialization.serializer<String>()), moduleArgs)
+            module().callAttr(
+                "execute_python_module",
+                moduleName,
+                argsJson,
+                cwd,
+                userSitePackagesDir.absolutePath
+            ).toString()
+        }.getOrElse { "Ошибка запуска модуля $moduleName: ${it.message}" }
+    }
+
     fun listInstalledPackages(): List<PythonPackageInfo> {
         return runCatching {
             val raw = module().callAttr(

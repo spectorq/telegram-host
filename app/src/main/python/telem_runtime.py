@@ -204,7 +204,7 @@ def run_bot_blocking(
         if "ImportError" in tb or "ModuleNotFoundError" in tb:
             callback.onLogLine(
                 "WARN",
-                "💡 Если скрипту нужен aiogram 3.x или нативный C/Rust-модуль (msgspec, uvloop, pydantic-core), переключите проект на движок «Termux»!"
+                "💡 Во встроенном Python предустановлен aiogram 2.x; если скрипту нужен aiogram 3.x (BaseMiddleware, DefaultBotProperties) или нативный C/Rust-модуль (pydantic-core, msgspec, uvloop, onnxruntime, curl_cffi), переключите проект на движок «Termux»!"
             )
         exit_code = 1
     finally:
@@ -293,6 +293,52 @@ def execute_python_snippet(
     return buf.getvalue()
 
 
+def execute_python_module(
+    module_name: str,
+    module_args_json: str,
+    cwd: str,
+    site_packages_dir: str,
+) -> str:
+    """Executes `python -m <module> [args...]` inside cwd and returns captured stdout + stderr."""
+    ensure_site_packages(site_packages_dir)
+    abs_dir = os.path.abspath(cwd) if cwd and os.path.isdir(cwd) else os.getcwd()
+    if abs_dir not in sys.path:
+        sys.path.insert(0, abs_dir)
+
+    try:
+        args_list = json.loads(module_args_json) if module_args_json else []
+        if not isinstance(args_list, list):
+            args_list = []
+    except Exception:
+        args_list = []
+
+    buf = io.StringIO()
+    old_cwd = os.getcwd()
+    old_argv = list(sys.argv)
+    old_stdout = sys.stdout
+    old_stderr = sys.stderr
+    try:
+        os.chdir(abs_dir)
+        sys.argv = [module_name] + [str(a) for a in args_list]
+        sys.stdout = buf
+        sys.stderr = buf
+        runpy.run_module(module_name, run_name="__main__", alter_sys=True)
+    except SystemExit as exc:
+        if exc.code not in (None, 0):
+            buf.write(f"\nSystemExit: {exc.code}\n")
+    except Exception:
+        buf.write("\n" + traceback.format_exc())
+    finally:
+        sys.argv = old_argv
+        sys.stdout = old_stdout
+        sys.stderr = old_stderr
+        try:
+            os.chdir(old_cwd)
+        except Exception:
+            pass
+    return buf.getvalue()
+
+
 def list_installed_packages(site_packages_dir: str) -> str:
     ensure_site_packages(site_packages_dir)
     items = []
@@ -333,19 +379,96 @@ def _should_install_dep(req_str: str) -> bool:
         return True
 
 
+def _extract_wheel(whl_path: str, site_packages_dir: str):
+    real_root = os.path.realpath(site_packages_dir)
+    with zipfile.ZipFile(whl_path, "r") as zf:
+        for member in zf.infolist():
+            dest = os.path.realpath(os.path.join(real_root, member.filename))
+            if dest != real_root and not dest.startswith(real_root + os.sep):
+                raise ValueError(f"Unsafe wheel path: {member.filename}")
+        zf.extractall(site_packages_dir)
+
+
+def _select_pure_wheel_from_pypi(data: dict, spec_str: str):
+    urls = data.get("urls", [])
+    info = data.get("info", {})
+    latest_ver = info.get("version", "")
+
+    def find_pure(url_list):
+        for u in url_list or []:
+            fn = u.get("filename", "")
+            if fn.endswith("-none-any.whl"):
+                return u
+        return None
+
+    try:
+        from packaging.requirements import Requirement
+        from packaging.version import Version
+        req = Requirement(spec_str)
+        specifier = req.specifier
+    except Exception:
+        specifier = None
+
+    if specifier is None or len(specifier) == 0:
+        return latest_ver, find_pure(urls), info.get("requires_dist") or []
+
+    # Check if latest already matches
+    try:
+        from packaging.version import Version
+        if latest_ver and Version(latest_ver) in specifier:
+            pure = find_pure(urls)
+            if pure is not None:
+                return latest_ver, pure, info.get("requires_dist") or []
+    except Exception:
+        pass
+
+    # Search releases in descending version order for a matching *-none-any.whl
+    releases = data.get("releases") or {}
+    candidates = []
+    try:
+        from packaging.version import Version
+        for ver_str, files in releases.items():
+            try:
+                v = Version(ver_str)
+            except Exception:
+                continue
+            if v in specifier:
+                pure = find_pure(files)
+                if pure is not None:
+                    candidates.append((v, ver_str, pure))
+        candidates.sort(key=lambda x: x[0], reverse=True)
+    except Exception:
+        candidates = []
+
+    if candidates:
+        _, best_ver, best_wheel = candidates[0]
+        return best_ver, best_wheel, info.get("requires_dist") or []
+    return latest_ver, None, info.get("requires_dist") or []
+
+
 def install_pure_python_package(
     package_spec: str,
     site_packages_dir: str,
     upgrade: bool = False,
 ) -> str:
     """
-    Runtime pure-Python wheel installer via PyPI JSON API.
-    Downloads *-none-any.whl into site_packages_dir without requiring native compilers.
+    Runtime pure-Python wheel installer via PyPI JSON API or local .whl file.
+    Downloads/extracts *-none-any.whl into site_packages_dir with PEP 440 version resolution.
     """
     ensure_site_packages(site_packages_dir)
     spec = (package_spec or "").strip()
     if not spec:
         return "Укажите имя пакета, например: pip install pyTelegramBotAPI"
+
+    # Support local .whl path
+    if spec.lower().endswith(".whl") and os.path.isfile(spec):
+        whl_name = os.path.basename(spec)
+        try:
+            _extract_wheel(spec, site_packages_dir)
+            importlib.invalidate_caches()
+            return f"✓ Установлен локальный wheel: {whl_name}"
+        except Exception as exc:
+            return f"✗ Ошибка установки локального wheel {whl_name}: {exc}"
 
     logs = []
     visited = set()
@@ -356,10 +479,11 @@ def install_pure_python_package(
     for d in importlib.metadata.distributions():
         nm = d.metadata.get("Name")
         if nm:
-            installed_map[nm.lower()] = d.version
+            norm_nm = re.sub(r"[-_.]+", "-", nm).lower()
+            installed_map[norm_nm] = d.version
 
     while queue:
-        current = queue.pop(0)
+        current = queue.pop(0).split(";")[0].strip()
         pkg_name = _parse_req_name(current)
         if not pkg_name:
             continue
@@ -368,9 +492,19 @@ def install_pure_python_package(
             continue
         visited.add(norm)
 
-        if not upgrade and pkg_name.lower() in installed_map and current == pkg_name:
-            logs.append(f"• {pkg_name} ({installed_map[pkg_name.lower()]}) уже установлен.")
-            continue
+        if not upgrade and norm in installed_map:
+            inst_ver = installed_map[norm]
+            satisfied = False
+            try:
+                from packaging.requirements import Requirement
+                from packaging.version import Version
+                req_obj = Requirement(current)
+                satisfied = len(req_obj.specifier) == 0 or (Version(inst_ver) in req_obj.specifier)
+            except Exception:
+                satisfied = (current == pkg_name)
+            if satisfied:
+                logs.append(f"• {pkg_name} ({inst_ver}) уже установлен.")
+                continue
 
         url = f"https://pypi.org/pypi/{pkg_name}/json"
         try:
@@ -381,20 +515,12 @@ def install_pure_python_package(
             logs.append(f"✗ Не удалось получить {pkg_name} с PyPI: {exc}")
             continue
 
-        info = data.get("info", {})
-        version = info.get("version", "")
-        urls = data.get("urls", [])
-        pure_wheel = None
-        for u in urls:
-            fn = u.get("filename", "")
-            if fn.endswith("-none-any.whl"):
-                pure_wheel = u
-                break
+        version, pure_wheel, req_dists = _select_pure_wheel_from_pypi(data, current)
 
         if pure_wheel is None:
             logs.append(
-                f"⚠ Пакет {pkg_name}=={version} содержит бинарный код (C/Rust), не совместимый с runtime-установкой на Android. "
-                f"Используйте встроенный пакет (если уже включён), pure-Python версию (например pydantic<2) или режим Termux Bridge."
+                f"⚠ Пакет {current} ({version}) не имеет pure-Python wheel (*-none-any.whl) или содержит бинарный код (C/Rust). "
+                f"Используйте встроенный пакет, pure-Python версию (например pydantic<2) или режим Termux Bridge."
             )
             continue
 
@@ -406,13 +532,8 @@ def install_pure_python_package(
             req_w = urllib.request.Request(whl_url, headers={"User-Agent": "TeleM-Host/2.0"})
             with urllib.request.urlopen(req_w, timeout=45, context=ctx) as wresp, open(tmp_path, "wb") as wf:
                 shutil.copyfileobj(wresp, wf)
-            real_root = os.path.realpath(site_packages_dir)
-            with zipfile.ZipFile(tmp_path, "r") as zf:
-                for member in zf.infolist():
-                    dest = os.path.realpath(os.path.join(real_root, member.filename))
-                    if dest != real_root and not dest.startswith(real_root + os.sep):
-                        raise ValueError(f"Unsafe wheel path: {member.filename}")
-                zf.extractall(site_packages_dir)
+            _extract_wheel(tmp_path, site_packages_dir)
+            installed_map[norm] = version
             logs.append(f"✓ Установлен {pkg_name}=={version}")
         except Exception as exc:
             logs.append(f"✗ Ошибка распаковки {whl_name}: {exc}")
@@ -423,11 +544,11 @@ def install_pure_python_package(
                 except Exception:
                     pass
 
-        for dep in info.get("requires_dist") or []:
+        for dep in req_dists:
             if _should_install_dep(dep):
-                dep_name = _parse_req_name(dep)
-                if dep_name:
-                    queue.append(dep_name)
+                dep_clean = dep.split(";")[0].strip()
+                if dep_clean:
+                    queue.append(dep_clean)
 
     importlib.invalidate_caches()
     return "\n".join(logs)

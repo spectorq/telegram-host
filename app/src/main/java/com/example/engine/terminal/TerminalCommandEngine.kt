@@ -120,7 +120,7 @@ class TerminalCommandEngine(
                     TerminalResult.Output("✗ Не удалось удалить: $arg")
                 }
             }
-            "pip", "pip3" -> handlePip(tokens.drop(1))
+            "pip", "pip3" -> handlePip(tokens.drop(1), effectiveDir)
             "python", "python3" -> handlePython(tokens.drop(1), effectiveDir)
             else -> TerminalResult.Output(
                 "Неизвестная команда: $cmd\nВведите `help` для списка доступных команд (pip, python << 'EOF', ls, cd, cat, zip-export)."
@@ -128,12 +128,12 @@ class TerminalCommandEngine(
         }
     }
 
-    private fun handlePip(args: List<String>): TerminalResult {
+    private fun handlePip(args: List<String>, effectiveDir: String): TerminalResult {
         if (args.isEmpty()) {
-            return TerminalResult.Output("Использование:\n  pip list\n  pip install <пакет>\n  pip install --upgrade <пакет>\n  pip uninstall <пакет>")
+            return TerminalResult.Output("Использование:\n  pip list | pip freeze\n  pip install <пакет> | pip install -r requirements.txt\n  pip install /path/to/file.whl\n  pip install --upgrade <пакет>\n  pip uninstall <пакет>")
         }
         return when (args[0].lowercase()) {
-            "list", "freeze" -> {
+            "list" -> {
                 val pkgs = pythonManager.listInstalledPackages()
                 if (pkgs.isEmpty()) {
                     TerminalResult.Output("Не удалось получить список пакетов Python.")
@@ -142,13 +142,50 @@ class TerminalCommandEngine(
                     TerminalResult.Output("Установленные пакеты (${pkgs.size}):\n$out")
                 }
             }
+            "freeze" -> {
+                val pkgs = pythonManager.listInstalledPackages()
+                if (pkgs.isEmpty()) {
+                    TerminalResult.Output("Не удалось получить список пакетов Python.")
+                } else {
+                    TerminalResult.Output(pkgs.joinToString("\n") { "${it.name}==${it.version}" })
+                }
+            }
             "install" -> {
                 val upgrade = args.any { it == "--upgrade" || it == "-U" }
-                val targets = args.drop(1).filter { !it.startsWith("-") }
-                if (targets.isEmpty()) {
-                    TerminalResult.Output("Укажите пакет, например: pip install pyTelegramBotAPI")
+                val specs = mutableListOf<String>()
+                var i = 1
+                while (i < args.size) {
+                    val token = args[i]
+                    when {
+                        token == "-r" || token == "--requirement" -> {
+                            val reqPath = args.getOrNull(i + 1)
+                                ?: return TerminalResult.Output("Укажите файл после -r, например: pip install -r requirements.txt")
+                            val reqFile = resolveDir(effectiveDir, reqPath)
+                            if (!reqFile.exists() || !reqFile.isFile) {
+                                return TerminalResult.Output("Файл зависимостей не найден: $reqPath")
+                            }
+                            reqFile.readLines(Charsets.UTF_8).forEach { rawLine ->
+                                val clean = rawLine.substringBefore('#').trim()
+                                if (clean.isNotEmpty() && !clean.startsWith("-")) {
+                                    specs.add(clean)
+                                }
+                            }
+                            i += 2
+                            continue
+                        }
+                        token.startsWith("-") -> { /* skip flag */ }
+                        token.endsWith(".whl", ignoreCase = true) -> {
+                            val localWhl = resolveDir(effectiveDir, token)
+                            specs.add(if (localWhl.exists()) localWhl.absolutePath else token)
+                        }
+                        else -> specs.add(token)
+                    }
+                    i++
+                }
+                if (specs.isEmpty()) {
+                    TerminalResult.Output("Укажите пакет или -r requirements.txt")
                 } else {
-                    val results = targets.map { spec ->
+                    val results = specs.map { spec ->
                         pythonManager.installPurePythonPackage(spec, upgrade)
                     }
                     TerminalResult.Output(results.joinToString("\n\n"))
@@ -176,8 +213,14 @@ class TerminalCommandEngine(
             val out = pythonManager.executePythonSnippet(code, effectiveDir)
             return TerminalResult.Output(out.ifBlank { "(выполнено без вывода)" })
         }
-        if (args[0] == "-m" && args.getOrNull(1) == "pip") {
-            return handlePip(args.drop(2))
+        if (args[0] == "-m") {
+            val modName = args.getOrNull(1)
+                ?: return TerminalResult.Output("Использование: python -m <модуль> [аргументы]")
+            if (modName == "pip") {
+                return handlePip(args.drop(2), effectiveDir)
+            }
+            val out = pythonManager.executePythonModule(modName, args.drop(2), effectiveDir)
+            return TerminalResult.Output(out.ifBlank { "(модуль завершён без вывода)" })
         }
         val scriptPath = args[0]
         val file = resolveDir(effectiveDir, scriptPath)
@@ -276,8 +319,8 @@ class TerminalCommandEngine(
 
     private fun helpText(): String = """
         Команды TeleM Terminal:
-        • pip list / pip install <пакет> / pip install -U <пакет> / pip uninstall <пакет>
-        • python --version / python -c "код" / python <script.py>
+        • pip list | pip freeze | pip install <пакет> | pip install -r requirements.txt | pip install ./file.whl | pip uninstall <пакет>
+        • python --version | python -c "код" | python -m <модуль> | python <script.py>
         • Многострочный heredoc:
           python << 'EOF'
             ...ваш код или AST-патчер...

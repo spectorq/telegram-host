@@ -92,6 +92,7 @@ chaquopy {
     version = "3.11"
     buildPython("python3")
     pip {
+      // Core HTTP / Async / Telegram
       install("certifi")
       install("charset-normalizer")
       install("idna")
@@ -101,6 +102,8 @@ chaquopy {
       install("aiosqlite")
       install("magic-filter")
       install("typing-extensions")
+      install("annotated-types")
+      install("typing-inspection")
       install("packaging")
       install("attrs")
       install("frozenlist")
@@ -108,8 +111,51 @@ chaquopy {
       install("multidict")
       install("yarl")
       install("aiohttp")
+      install("aiohappyeyeballs")
+      install("propcache")
+      install("python-socks")
+      install("aiohttp-socks")
       install("pydantic<2")
       install("aiogram<3")
+      install("pyTelegramBotAPI")
+
+      // Scheduling, NLP, Parsing & Data
+      install("APScheduler")
+      install("pytz")
+      install("tzdata")
+      install("tzlocal")
+      install("beautifulsoup4")
+      install("soupsieve")
+      install("defusedxml")
+      install("deep-translator")
+      install("emoji")
+      install("PyYAML")
+      install("tabulate")
+      install("tqdm")
+      install("filelock")
+      install("fsspec")
+      install("huggingface-hub==0.30.2")
+      install("protobuf")
+      install("flatbuffers")
+      install("archspec")
+      install("pymorphy3")
+      install("pymorphy3-dicts-ru")
+
+      // Native Chaquopy-supported & Media / Audio / Graphics / PDF
+      install("numpy")
+      install("pillow")
+      install("brotli")
+      install("cffi")
+      install("pycparser")
+      install("lz4")
+      install("colorthief")
+      install("fonttools")
+      install("fpdf2")
+      install("mutagen")
+      install("edge-tts")
+      install("SpeechRecognition")
+      install("standard-aifc")
+      install("standard-chunk")
     }
   }
 }
