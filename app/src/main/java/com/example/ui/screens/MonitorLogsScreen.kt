@@ -58,6 +58,8 @@ import java.util.Locale
 fun MonitorLogsScreen(
     logs: List<LogEntry>,
     telemetry: TelemetrySnapshot,
+    showTermuxSwitchBanner: Boolean,
+    onSwitchToTermux: () -> Unit,
     onClearLogs: () -> Unit,
     onShareLogs: () -> Unit,
     onRestartBot: () -> Unit,
@@ -192,13 +194,53 @@ fun MonitorLogsScreen(
                 onClick = { autoScroll = !autoScroll },
                 border = BorderStroke(1.dp, if (autoScroll) TeleMColors.OnlineGreen else TeleMColors.CardBorder),
                 shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.height(36.dp)
+                modifier = Modifier.height(48.dp)
             ) {
                 Text(
                     if (autoScroll) "Автоскролл ВКЛ" else "Пауза",
                     fontSize = 11.sp,
                     color = if (autoScroll) TeleMColors.OnlineGreen else TeleMColors.TextSecondary
                 )
+            }
+        }
+
+        if (showTermuxSwitchBanner) {
+            GlassSurfaceCard(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 14.dp,
+                borderColor = TeleMColors.AmberPrimary.copy(alpha = 0.65f)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Нужен aiogram 3 / C-модули (BaseMiddleware, msgspec, uvloop)?",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = TeleMColors.AmberBright
+                    )
+                    Text(
+                        text = "Встроенный Python поддерживает aiogram 2.x. Для aiogram 3.x и бинарных пакетов переключите проект на движок Termux.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TeleMColors.TextSecondary
+                    )
+                    Button(
+                        onClick = onSwitchToTermux,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = TeleMColors.AmberPrimary,
+                            contentColor = TeleMColors.OnAmberDark
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("switch_to_termux_banner_button")
+                    ) {
+                        Text("Переключить на Termux и запустить", fontWeight = FontWeight.Bold)
+                    }
+                }
             }
         }
 

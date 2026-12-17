@@ -71,6 +71,7 @@ import com.example.data.db.AiChatMessageEntity
 import com.example.data.db.AiChatSessionEntity
 import com.example.data.db.BotProfileEntity
 import com.example.ui.components.GlassSurfaceCard
+import com.example.ui.components.MarkdownMessageContent
 import com.example.ui.components.TeleMAmbientBackground
 import com.example.ui.theme.AppIcons
 import com.example.ui.theme.MonoFontFamily
@@ -103,6 +104,7 @@ fun AiAgentScreen(
     onPickPhoto: () -> Unit,
     onClearPendingPhoto: () -> Unit,
     onSendMessage: (String) -> Unit,
+    onCancelThinking: () -> Unit,
     onApprovePatch: (AiChatMessageEntity, restartAfter: Boolean) -> Unit,
     onRejectPatch: (AiChatMessageEntity) -> Unit
 ) {
@@ -324,14 +326,12 @@ fun AiAgentScreen(
                             }
                             AiChatRole.ASSISTANT -> {
                                 GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
-                                    SelectionContainer {
-                                        Text(
-                                            text = msg.content,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = TeleMColors.TextPrimary,
-                                            modifier = Modifier.padding(14.dp)
-                                        )
-                                    }
+                                    MarkdownMessageContent(
+                                        rawText = msg.content,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(14.dp)
+                                    )
                                 }
                             }
                             AiChatRole.PROPOSED_PATCH -> {
@@ -355,7 +355,9 @@ fun AiAgentScreen(
                             borderColor = TeleMColors.AmberPrimary.copy(alpha = 0.45f)
                         ) {
                             Row(
-                                modifier = Modifier.padding(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 CircularProgressIndicator(
@@ -367,8 +369,21 @@ fun AiAgentScreen(
                                 Text(
                                     text = liveTrace.ifBlank { "Анализирую проект…" },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = TeleMColors.AmberBright
+                                    color = TeleMColors.AmberBright,
+                                    modifier = Modifier.weight(1f)
                                 )
+                                TextButton(
+                                    onClick = onCancelThinking,
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("ai_cancel_button")
+                                ) {
+                                    Text(
+                                        text = "Стоп",
+                                        color = TeleMColors.ErrorRed,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
                             }
                         }
                     }

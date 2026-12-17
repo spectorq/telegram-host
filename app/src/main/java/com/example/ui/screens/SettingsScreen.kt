@@ -32,6 +32,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.model.HostSettings
+import com.example.engine.termux.TermuxBridgeManager
 import com.example.ui.components.GlassSurfaceCard
 import com.example.ui.theme.AppIcons
 import com.example.ui.theme.MonoFontFamily
@@ -42,9 +43,13 @@ fun SettingsScreen(
     settings: HostSettings,
     hasAllFilesAccess: Boolean,
     isBatteryOptimizedIgnored: Boolean,
+    termuxInstalled: Boolean,
+    hasTermuxPermission: Boolean,
     maskedGeminiKey: String,
     onRequestAllFilesAccess: () -> Unit,
     onRequestIgnoreBatteryOpt: () -> Unit,
+    onRequestTermuxPermission: () -> Unit,
+    onOpenTermuxApp: () -> Unit,
     onToggleWakeLock: (Boolean) -> Unit,
     onChangeMaxRetries: (Int) -> Unit,
     onOpenAiAgentSettings: () -> Unit,
@@ -103,6 +108,73 @@ fun SettingsScreen(
                                 .testTag("grant_all_files_button")
                         ) {
                             Text("Выдать доступ к файлам", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Termux Bridge Status & Setup
+        item {
+            GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Termux Bridge (aiogram 3 и C/Rust пакеты)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = TeleMColors.TextPrimary
+                    )
+                    Text(
+                        text = when {
+                            !termuxInstalled -> "Termux не установлен на устройстве."
+                            !hasTermuxPermission -> "Termux установлен ✅ Нужно выдать разрешение RUN_COMMAND."
+                            else -> "Termux готов ✅ Доступ RUN_COMMAND выдан."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = when {
+                            !termuxInstalled -> TeleMColors.TextSecondary
+                            !hasTermuxPermission -> TeleMColors.WarningGold
+                            else -> TeleMColors.OnlineGreen
+                        }
+                    )
+                    if (termuxInstalled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (!hasTermuxPermission) {
+                                Button(
+                                    onClick = onRequestTermuxPermission,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = TeleMColors.AmberPrimary,
+                                        contentColor = TeleMColors.OnAmberDark
+                                    ),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                ) {
+                                    Text("Выдать RUN_COMMAND", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(TermuxBridgeManager.TERMUX_SETUP_ONE_LINER))
+                                    onShowMessage("Команда настройки скопирована — вставьте в Termux")
+                                    onOpenTermuxApp()
+                                },
+                                border = BorderStroke(1.dp, TeleMColors.CardBorderWarm),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                            ) {
+                                Text("Настроить Termux", color = TeleMColors.AmberPrimary, fontSize = 12.sp)
+                            }
                         }
                     }
                 }

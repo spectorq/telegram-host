@@ -4,7 +4,12 @@ import kotlinx.serialization.Serializable
 
 enum class EngineMode(val label: String, val shortTag: String) {
     EMBEDDED_PYTHON("Встроенный Python 3.11", "Python 3.11"),
-    TERMUX_BRIDGE("Termux Bridge (внешний)", "Termux")
+    TERMUX_BRIDGE("Termux (все C/Rust пакеты)", "Termux")
+}
+
+enum class TerminalBackend(val label: String) {
+    EMBEDDED("Встроенный Python"),
+    TERMUX("Termux")
 }
 
 enum class BotRunState {

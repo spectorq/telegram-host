@@ -22,6 +22,7 @@ import com.example.core.model.ProjectFileItem
 import com.example.core.model.ProposedPatchPayload
 import com.example.core.model.PythonPackageInfo
 import com.example.core.model.TelemetrySnapshot
+import com.example.core.model.TerminalBackend
 import com.example.core.security.KeystoreCrypto
 import com.example.data.db.AiChatMessageEntity
 import com.example.data.db.AiChatSessionEntity
@@ -31,8 +32,11 @@ import com.example.engine.ai.GeminiAgentOrchestrator
 import com.example.engine.service.BotHostForegroundService
 import com.example.engine.terminal.TerminalCommandEngine
 import com.example.engine.terminal.TerminalResult
+import com.example.engine.termux.TermuxBridgeManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -132,6 +136,9 @@ class TeleMHostViewModel(application: Application) : AndroidViewModel(applicatio
     private val _isTerminalBusy = MutableStateFlow(false)
     val isTerminalBusy: StateFlow<Boolean> = _isTerminalBusy.asStateFlow()
 
+    private val _terminalBackend = MutableStateFlow(TerminalBackend.EMBEDDED)
+    val terminalBackend: StateFlow<TerminalBackend> = _terminalBackend.asStateFlow()
+
     private val _installedPackages = MutableStateFlow<List<PythonPackageInfo>>(emptyList())
     val installedPackages: StateFlow<List<PythonPackageInfo>> = _installedPackages.asStateFlow()
 
@@ -168,6 +175,8 @@ class TeleMHostViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _pendingPhotoPath = MutableStateFlow<String?>(null)
     val pendingPhotoPath: StateFlow<String?> = _pendingPhotoPath.asStateFlow()
+
+    private var aiRequestJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -353,46 +362,131 @@ class TeleMHostViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun setTerminalBackend(backend: TerminalBackend) {
+        _terminalBackend.value = backend
+    }
+
+    fun isTermuxInstalled(): Boolean = TermuxBridgeManager.isTermuxInstalled(app)
+
+    fun hasTermuxPermission(): Boolean = TermuxBridgeManager.hasRunCommandPermission(app)
+
+    fun openTermuxApp() {
+        if (!TermuxBridgeManager.launchTermuxApp(app)) {
+            showMessage("Termux не найден на устройстве")
+        }
+    }
+
+    fun switchActiveBotToTermuxAndStart() {
+        viewModelScope.launch {
+            val bot = activeBot.value ?: return@launch
+            val updated = bot.copy(engineMode = EngineMode.TERMUX_BRIDGE)
+            botRepo.saveBot(updated)
+            botRepo.logEvent("Движок «${bot.name}» переключён на Termux", EventTone.INFO)
+            if (!TermuxBridgeManager.isTermuxInstalled(app)) {
+                showMessage("Установите Termux для запуска проектов с aiogram 3 / C-модулями")
+                return@launch
+            }
+            val prefs = settings.value
+            BotHostForegroundService.startBot(
+                context = app,
+                botId = bot.id,
+                keepWakeLock = prefs.keepWakeLock,
+                maxRetries = prefs.maxRestartRetries
+            )
+        }
+    }
+
     // Terminal
     fun runTerminalCommand(rawCommand: String) {
         val trimmed = rawCommand.trim()
         if (trimmed.isEmpty() || _isTerminalBusy.value) return
         viewModelScope.launch {
             _isTerminalBusy.value = true
-            val cwd = _terminalWorkingDir.value
-            val promptLabel = File(cwd).name.ifBlank { "root" }
-            when (val res = terminalEngine.execute(trimmed, cwd)) {
-                TerminalResult.ClearScreen -> {
+            try {
+                val cwd = _terminalWorkingDir.value
+                val dirLabel = File(cwd).name.ifBlank { "root" }
+                val backend = _terminalBackend.value
+
+                if (trimmed.equals("clear", ignoreCase = true) || trimmed.equals("cls", ignoreCase = true)) {
                     _terminalBlocks.value = emptyList()
+                    return@launch
                 }
-                TerminalResult.TriggerZipExport -> {
+
+                if (backend == TerminalBackend.TERMUX) {
+                    if (trimmed.startsWith("cd ")) {
+                        val arg = trimmed.removePrefix("cd ").trim().trim('\'', '"')
+                        val target = if (File(arg).isAbsolute) File(arg).canonicalFile else File(cwd, arg).canonicalFile
+                        if (target.exists() && target.isDirectory) {
+                            _terminalWorkingDir.value = target.canonicalPath
+                            _terminalBlocks.value = _terminalBlocks.value + TerminalBlock(
+                                id = termSeq++,
+                                prompt = "termux • $dirLabel",
+                                command = trimmed,
+                                output = "cwd -> ${target.canonicalPath}"
+                            )
+                        } else {
+                            _terminalBlocks.value = _terminalBlocks.value + TerminalBlock(
+                                id = termSeq++,
+                                prompt = "termux • $dirLabel",
+                                command = trimmed,
+                                output = "cd: каталог не найден: $arg",
+                                isError = true
+                            )
+                        }
+                        return@launch
+                    }
+
+                    val res = TermuxBridgeManager.runTerminalCommandInTermux(
+                        context = app,
+                        rawCommand = trimmed,
+                        workingDir = cwd,
+                        openSession = false
+                    )
                     _terminalBlocks.value = _terminalBlocks.value + TerminalBlock(
                         id = termSeq++,
-                        prompt = promptLabel,
+                        prompt = "termux • $dirLabel",
                         command = trimmed,
-                        output = "Запускаю упаковку папки проекта в ZIP…"
+                        output = res.output,
+                        isError = !res.ok
                     )
-                    exportActiveBotToZip(excludeCaches = true, shareAfter = false)
-                }
-                is TerminalResult.Output -> {
-                    if (res.newWorkingDir != null) {
-                        _terminalWorkingDir.value = res.newWorkingDir
-                    }
-                    _terminalBlocks.value = _terminalBlocks.value + TerminalBlock(
-                        id = termSeq++,
-                        prompt = promptLabel,
-                        command = trimmed,
-                        output = res.text,
-                        isError = res.text.startsWith("✗") || res.text.contains("Traceback")
-                    )
-                    if (trimmed.startsWith("pip install", ignoreCase = true)) {
-                        botRepo.logEvent("Обновлены пакеты Python ($trimmed)", EventTone.INFO)
-                        refreshInstalledPackages()
-                    }
                     refreshLiveFiles()
+                    return@launch
                 }
+
+                when (val res = terminalEngine.execute(trimmed, cwd)) {
+                    TerminalResult.ClearScreen -> {
+                        _terminalBlocks.value = emptyList()
+                    }
+                    TerminalResult.TriggerZipExport -> {
+                        _terminalBlocks.value = _terminalBlocks.value + TerminalBlock(
+                            id = termSeq++,
+                            prompt = dirLabel,
+                            command = trimmed,
+                            output = "Запускаю упаковку папки проекта в ZIP…"
+                        )
+                        exportActiveBotToZip(excludeCaches = true, shareAfter = false)
+                    }
+                    is TerminalResult.Output -> {
+                        if (res.newWorkingDir != null) {
+                            _terminalWorkingDir.value = res.newWorkingDir
+                        }
+                        _terminalBlocks.value = _terminalBlocks.value + TerminalBlock(
+                            id = termSeq++,
+                            prompt = dirLabel,
+                            command = trimmed,
+                            output = res.text,
+                            isError = res.text.startsWith("✗") || res.text.contains("Traceback")
+                        )
+                        if (trimmed.startsWith("pip install", ignoreCase = true)) {
+                            botRepo.logEvent("Обновлены пакеты Python ($trimmed)", EventTone.INFO)
+                            refreshInstalledPackages()
+                        }
+                        refreshLiveFiles()
+                    }
+                }
+            } finally {
+                _isTerminalBusy.value = false
             }
-            _isTerminalBusy.value = false
         }
     }
 
@@ -490,6 +584,9 @@ class TeleMHostViewModel(application: Application) : AndroidViewModel(applicatio
             _isFetchingModels.value = false
             res.onSuccess { list ->
                 _availableModels.value = list
+                if (!candidateApiKey.isNullOrBlank()) {
+                    settingsRepo.saveGeminiApiKey(candidateApiKey)
+                }
                 if (list.isEmpty()) {
                     _modelFetchError.value = "API не вернул доступных моделей генерации"
                 }
@@ -511,104 +608,123 @@ class TeleMHostViewModel(application: Application) : AndroidViewModel(applicatio
         _pendingPhotoPath.value = null
     }
 
+    fun cancelAiMessage() {
+        aiRequestJob?.cancel()
+        aiRequestJob = null
+        _agentLiveTrace.value = ""
+        _isAgentThinking.value = false
+    }
+
     fun sendAiMessage(userText: String) {
         val trimmed = userText.trim()
         val photoPath = _pendingPhotoPath.value
         if ((trimmed.isEmpty() && photoPath == null) || _isAgentThinking.value) return
-        viewModelScope.launch {
-            val bot = activeBot.value
-            val effectiveDir = bot?.projectDir ?: Environment.getExternalStorageDirectory().absolutePath
-            val effectiveEntry = bot?.entryFile ?: "(не выбран)"
-            val apiKey = settingsRepo.getDecryptedGeminiApiKey()
-            if (apiKey.isBlank()) {
-                _effects.emit(UiEffect.ShowMessage("Вставьте ваш Gemini API-ключ вверху окна AI Agent"))
-                return@launch
-            }
-
-            _pendingPhotoPath.value = null
-            val displayText = trimmed.ifBlank { "📷 Фотография" }
-
-            var sid = _activeSessionId.value
-            if (sid == null) {
-                sid = botRepo.createSession(bot?.id, displayText.take(36))
-                _activeSessionId.value = sid
-            } else {
-                val msgs = botRepo.getMessagesOnce(sid)
-                if (msgs.isEmpty()) {
-                    botRepo.updateSessionTitle(sid, displayText.take(36))
+        aiRequestJob?.cancel()
+        aiRequestJob = viewModelScope.launch {
+            try {
+                val bot = activeBot.value
+                val effectiveDir = bot?.projectDir ?: Environment.getExternalStorageDirectory().absolutePath
+                val effectiveEntry = bot?.entryFile ?: "(не выбран)"
+                val apiKey = settingsRepo.getDecryptedGeminiApiKey()
+                if (apiKey.isBlank()) {
+                    _effects.emit(UiEffect.ShowMessage("Вставьте ваш Gemini API-ключ вверху окна AI Agent"))
+                    return@launch
                 }
-            }
 
-            val existingMsgs = botRepo.getMessagesOnce(sid)
-            val historyItems = existingMsgs
-                .filter { it.role == AiChatRole.USER || it.role == AiChatRole.ASSISTANT }
-                .map { Triple(if (it.role == AiChatRole.USER) "user" else "model", it.content, it.attachmentPath) }
+                _pendingPhotoPath.value = null
+                val displayText = trimmed.ifBlank { "📷 Фотография" }
 
-            botRepo.addMessage(
-                sessionId = sid,
-                role = AiChatRole.USER,
-                content = displayText,
-                attachmentPath = photoPath.orEmpty()
-            )
-            _isAgentThinking.value = true
-            _agentLiveTrace.value = "Подключаюсь к Gemini (${settings.value.selectedGeminiModel})…"
-
-            val result = aiOrchestrator.runConversationTurn(
-                apiKey = apiKey,
-                model = settings.value.selectedGeminiModel,
-                projectDir = effectiveDir,
-                entryFile = effectiveEntry,
-                historyItems = historyItems,
-                userPrompt = trimmed,
-                attachmentPath = photoPath,
-                recentLogs = logsState.value,
-                onTrace = { trace ->
-                    withContext(Dispatchers.Main) {
-                        _agentLiveTrace.value = trace
+                var sid = _activeSessionId.value
+                if (sid == null) {
+                    sid = botRepo.createSession(bot?.id, displayText.take(36))
+                    _activeSessionId.value = sid
+                } else {
+                    val msgs = botRepo.getMessagesOnce(sid)
+                    if (msgs.isEmpty()) {
+                        botRepo.updateSessionTitle(sid, displayText.take(36))
                     }
                 }
-            )
 
-            if (result.toolTraces.isNotEmpty()) {
+                val existingMsgs = botRepo.getMessagesOnce(sid)
+                val historyItems = existingMsgs
+                    .filter { it.role == AiChatRole.USER || it.role == AiChatRole.ASSISTANT }
+                    .map { Triple(if (it.role == AiChatRole.USER) "user" else "model", it.content, it.attachmentPath) }
+
                 botRepo.addMessage(
                     sessionId = sid,
-                    role = AiChatRole.TOOL_TRACE,
-                    content = result.toolTraces.joinToString("\n") { "• $it" }
+                    role = AiChatRole.USER,
+                    content = displayText,
+                    attachmentPath = photoPath.orEmpty()
                 )
-            }
-            if (result.errorMessage != null) {
-                botRepo.addMessage(
-                    sessionId = sid,
-                    role = AiChatRole.ASSISTANT,
-                    content = "⚠️ ${result.errorMessage}"
+                val activeModel = settings.value.selectedGeminiModel
+                _isAgentThinking.value = true
+                _agentLiveTrace.value = "Подключаюсь к Gemini ($activeModel)…"
+
+                val result = aiOrchestrator.runConversationTurn(
+                    apiKey = apiKey,
+                    model = activeModel,
+                    projectDir = effectiveDir,
+                    entryFile = effectiveEntry,
+                    historyItems = historyItems,
+                    userPrompt = trimmed,
+                    attachmentPath = photoPath,
+                    recentLogs = logsState.value,
+                    onTrace = { trace ->
+                        _agentLiveTrace.value = trace
+                    }
                 )
-            } else if (result.assistantReply.isNotBlank()) {
-                botRepo.addMessage(
-                    sessionId = sid,
-                    role = AiChatRole.ASSISTANT,
-                    content = result.assistantReply
-                )
-            }
-            for (patch in result.proposedPatches) {
-                val payloadJson = json.encodeToString(patch)
-                val label = when (patch.actionType) {
-                    "terminal_command" -> "Команда терминала: ${patch.terminalCommand}"
-                    "create_device_file" -> "Создать файл на устройстве: ${patch.relativePath}"
-                    "create_file" -> "Создать файл: ${patch.relativePath}"
-                    else -> "Изменить ${patch.relativePath}" +
-                        if (patch.targetFunction.isNotBlank()) " (${patch.targetFunction})" else ""
+
+                if (result.toolTraces.isNotEmpty()) {
+                    botRepo.addMessage(
+                        sessionId = sid,
+                        role = AiChatRole.TOOL_TRACE,
+                        content = result.toolTraces.joinToString("\n") { "• $it" }
+                    )
                 }
-                botRepo.addMessage(
-                    sessionId = sid,
-                    role = AiChatRole.PROPOSED_PATCH,
-                    content = label,
-                    patchPayloadJson = payloadJson,
-                    patchStatus = PatchStatus.PENDING
-                )
+                if (result.errorMessage != null) {
+                    botRepo.addMessage(
+                        sessionId = sid,
+                        role = AiChatRole.ASSISTANT,
+                        content = "⚠️ ${result.errorMessage}"
+                    )
+                } else if (result.assistantReply.isNotBlank()) {
+                    botRepo.addMessage(
+                        sessionId = sid,
+                        role = AiChatRole.ASSISTANT,
+                        content = result.assistantReply
+                    )
+                }
+                for (patch in result.proposedPatches) {
+                    val payloadJson = json.encodeToString(patch)
+                    val label = when (patch.actionType) {
+                        "terminal_command" -> "Команда терминала: ${patch.terminalCommand}"
+                        "create_device_file" -> "Создать файл на устройстве: ${patch.relativePath}"
+                        "create_file" -> "Создать файл: ${patch.relativePath}"
+                        else -> "Изменить ${patch.relativePath}" +
+                            if (patch.targetFunction.isNotBlank()) " (${patch.targetFunction})" else ""
+                    }
+                    botRepo.addMessage(
+                        sessionId = sid,
+                        role = AiChatRole.PROPOSED_PATCH,
+                        content = label,
+                        patchPayloadJson = payloadJson,
+                        patchStatus = PatchStatus.PENDING
+                    )
+                }
+            } catch (_: CancellationException) {
+                val sid = _activeSessionId.value
+                if (sid != null) {
+                    botRepo.addMessage(sid, AiChatRole.ASSISTANT, "Запрос отменён.")
+                }
+            } catch (t: Throwable) {
+                val sid = _activeSessionId.value
+                if (sid != null) {
+                    botRepo.addMessage(sid, AiChatRole.ASSISTANT, "⚠️ Ошибка AI Agent: ${t.message ?: t::class.simpleName}")
+                }
+            } finally {
+                _agentLiveTrace.value = ""
+                _isAgentThinking.value = false
             }
-
-            _agentLiveTrace.value = ""
-            _isAgentThinking.value = false
         }
     }
 

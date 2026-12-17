@@ -201,6 +201,11 @@ def run_bot_blocking(
         tb = traceback.format_exc()
         for line in tb.splitlines():
             callback.onLogLine("ERR", line)
+        if "ImportError" in tb or "ModuleNotFoundError" in tb:
+            callback.onLogLine(
+                "WARN",
+                "💡 Если скрипту нужен aiogram 3.x или нативный C/Rust-модуль (msgspec, uvloop, pydantic-core), переключите проект на движок «Termux»!"
+            )
         exit_code = 1
     finally:
         try:

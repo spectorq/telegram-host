@@ -6,7 +6,9 @@ import com.example.core.model.LogEntry
 import com.example.core.model.ProposedPatchPayload
 import com.example.engine.python.PythonRuntimeManager
 import com.example.engine.storage.ProjectStorageManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -19,13 +21,20 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.File
+import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class AgentRunResult(
     val assistantReply: String,
@@ -40,10 +49,30 @@ class GeminiAgentOrchestrator(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val client = OkHttpClient.Builder()
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .callTimeout(55, TimeUnit.SECONDS)
         .build()
+
+    private suspend fun executeCancellable(request: Request): Pair<Int, String> =
+        suspendCancellableCoroutine { cont ->
+            val call = client.newCall(request)
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        val body = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                        if (cont.isActive) cont.resume(resp.code to body)
+                    }
+                }
+            })
+        }
 
     suspend fun fetchAvailableModels(apiKey: String): Result<List<GeminiModelOption>> =
         withContext(Dispatchers.IO) {
@@ -182,135 +211,198 @@ class GeminiAgentOrchestrator(
         val systemInstruction = buildSystemPrompt(projectDir, entryFile)
         val toolsArray = buildToolsDeclaration()
 
+        val cleanModel = model.trim().removePrefix("models/").ifBlank { "gemini-2.5-flash" }
         val endpoint =
-            "https://generativelanguage.googleapis.com/v1beta/models/${model.trim()}:generateContent?key=${apiKey.trim()}"
+            "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=${URLEncoder.encode(apiKey.trim(), "UTF-8")}"
 
         var finalReply = ""
-        for (step in 0 until 8) {
-            val payload = buildJsonObject {
-                put("systemInstruction", buildJsonObject {
-                    put("parts", buildJsonArray {
-                        add(buildJsonObject { put("text", systemInstruction) })
-                    })
-                })
-                put("contents", JsonArray(contents))
-                put("tools", toolsArray)
-                put("generationConfig", buildJsonObject {
-                    put("temperature", 0.2)
-                })
-            }.toString()
+        var useToolsAndSystem = !cleanModel.startsWith("gemma", ignoreCase = true)
+        var retriedPlainMode = false
 
-            val request = Request.Builder()
-                .url(endpoint)
-                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
-
-            val responseBody = runCatching {
-                client.newCall(request).execute().use { resp ->
-                    val bodyStr = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        val errMsg = extractApiError(bodyStr, resp.code)
-                        return@withContext AgentRunResult(
-                            assistantReply = finalReply,
-                            toolTraces = traces,
-                            proposedPatches = proposedPatches,
-                            errorMessage = errMsg
-                        )
-                    }
-                    bodyStr
-                }
-            }.getOrElse { exc ->
-                return@withContext AgentRunResult(
-                    assistantReply = finalReply,
-                    toolTraces = traces,
-                    proposedPatches = proposedPatches,
-                    errorMessage = "Ошибка сети Gemini API: ${exc.message}"
-                )
-            }
-
-            val root = runCatching { json.parseToJsonElement(responseBody).jsonObject }.getOrNull()
-                ?: return@withContext AgentRunResult(
-                    assistantReply = finalReply,
-                    toolTraces = traces,
-                    proposedPatches = proposedPatches,
-                    errorMessage = "Некорректный ответ Gemini API"
+        try {
+            var step = 0
+            while (step < 8) {
+                onTrace(
+                    if (step == 0) "Отправляю запрос в $cleanModel…"
+                    else "Анализирую результаты ($cleanModel, шаг ${step + 1}/8)…"
                 )
 
-            val candidate = root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
-                ?: return@withContext AgentRunResult(
-                    assistantReply = finalReply,
-                    toolTraces = traces,
-                    proposedPatches = proposedPatches,
-                    errorMessage = "Gemini вернул пустой ответ"
-                )
-
-            val contentObj = candidate["content"]?.jsonObject ?: break
-            val parts = contentObj["parts"]?.jsonArray ?: break
-            contents.add(contentObj)
-
-            val textParts = mutableListOf<String>()
-            val functionCalls = mutableListOf<JsonObject>()
-            for (part in parts) {
-                val obj = part.jsonObject
-                obj["text"]?.jsonPrimitive?.content?.let { if (it.isNotBlank()) textParts.add(it) }
-                obj["functionCall"]?.jsonObject?.let { functionCalls.add(it) }
-            }
-            if (textParts.isNotEmpty()) {
-                finalReply = if (finalReply.isBlank()) {
-                    textParts.joinToString("\n")
+                val requestContents = if (useToolsAndSystem) {
+                    JsonArray(contents)
                 } else {
-                    "$finalReply\n\n${textParts.joinToString("\n")}"
+                    val patched = contents.toMutableList()
+                    val firstUserIdx = patched.indexOfFirst {
+                        it["role"]?.jsonPrimitive?.contentOrNull == "user"
+                    }
+                    if (firstUserIdx >= 0) {
+                        val orig = patched[firstUserIdx]
+                        val origParts = orig["parts"]?.jsonArray?.toList().orEmpty()
+                        patched[firstUserIdx] = buildJsonObject {
+                            put("role", "user")
+                            put("parts", buildJsonArray {
+                                add(buildJsonObject { put("text", "$systemInstruction\n\n---\n") })
+                                origParts.forEach { add(it) }
+                            })
+                        }
+                    }
+                    JsonArray(patched)
                 }
-            }
 
-            if (functionCalls.isEmpty()) {
-                return@withContext AgentRunResult(
-                    assistantReply = finalReply.ifBlank { "Готово. Проверьте предложенные действия ниже." },
-                    toolTraces = traces,
-                    proposedPatches = proposedPatches
-                )
-            }
-
-            val functionResponses = mutableListOf<JsonObject>()
-            for (call in functionCalls) {
-                val fnName = call["name"]?.jsonPrimitive?.content ?: continue
-                val args = call["args"]?.jsonObject ?: JsonObject(emptyMap())
-                val (resultObj, traceMsg, patchProposal) = executeToolCall(
-                    fnName = fnName,
-                    args = args,
-                    projectDir = projectDir,
-                    recentLogs = recentLogs
-                )
-                if (traceMsg != null) {
-                    traces.add(traceMsg)
-                    onTrace(traceMsg)
-                }
-                if (patchProposal != null) {
-                    proposedPatches.add(patchProposal)
-                }
-                functionResponses.add(
-                    buildJsonObject {
-                        put("functionResponse", buildJsonObject {
-                            put("name", fnName)
-                            put("response", resultObj)
+                val payload = buildJsonObject {
+                    if (useToolsAndSystem) {
+                        put("systemInstruction", buildJsonObject {
+                            put("parts", buildJsonArray {
+                                add(buildJsonObject { put("text", systemInstruction) })
+                            })
                         })
+                        put("tools", toolsArray)
+                    }
+                    put("contents", requestContents)
+                    put("generationConfig", buildJsonObject {
+                        put("temperature", 0.2)
+                    })
+                }.toString()
+
+                val request = Request.Builder()
+                    .url(endpoint)
+                    .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+
+                val (httpCode, responseBody) = try {
+                    executeCancellable(request)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (exc: Throwable) {
+                    return@withContext AgentRunResult(
+                        assistantReply = finalReply,
+                        toolTraces = traces,
+                        proposedPatches = proposedPatches,
+                        errorMessage = "Ошибка сети или таймаут Gemini API ($cleanModel): ${exc.message ?: exc::class.simpleName}"
+                    )
+                }
+
+                if (httpCode !in 200..299) {
+                    val lowerErr = responseBody.lowercase()
+                    val unsupportedTools = useToolsAndSystem && !retriedPlainMode && httpCode == 400 && (
+                        lowerErr.contains("function calling") ||
+                            lowerErr.contains("developer instruction") ||
+                            lowerErr.contains("systeminstruction") ||
+                            lowerErr.contains("tools")
+                        )
+                    if (unsupportedTools) {
+                        useToolsAndSystem = false
+                        retriedPlainMode = true
+                        onTrace("Модель $cleanModel без tool-calling — повторяю в обычном режиме…")
+                        continue
+                    }
+                    return@withContext AgentRunResult(
+                        assistantReply = finalReply,
+                        toolTraces = traces,
+                        proposedPatches = proposedPatches,
+                        errorMessage = extractApiError(responseBody, httpCode)
+                    )
+                }
+
+                val root = runCatching { json.parseToJsonElement(responseBody).jsonObject }.getOrNull()
+                    ?: return@withContext AgentRunResult(
+                        assistantReply = finalReply,
+                        toolTraces = traces,
+                        proposedPatches = proposedPatches,
+                        errorMessage = "Некорректный JSON-ответ Gemini API"
+                    )
+
+                val candidate = runCatching {
+                    root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
+                }.getOrNull()
+                    ?: return@withContext AgentRunResult(
+                        assistantReply = finalReply,
+                        toolTraces = traces,
+                        proposedPatches = proposedPatches,
+                        errorMessage = "Модель $cleanModel вернула пустой ответ (возможно, сработал фильтр безопасности)"
+                    )
+
+                val contentObj = runCatching { candidate["content"]?.jsonObject }.getOrNull() ?: break
+                val parts = runCatching { contentObj["parts"]?.jsonArray }.getOrNull() ?: break
+                contents.add(contentObj)
+
+                val textParts = mutableListOf<String>()
+                val functionCalls = mutableListOf<JsonObject>()
+                for (part in parts) {
+                    val obj = runCatching { part.jsonObject }.getOrNull() ?: continue
+                    val isThought = obj["thought"]?.jsonPrimitive?.contentOrNull == "true"
+                    if (!isThought) {
+                        obj["text"]?.jsonPrimitive?.contentOrNull?.let { if (it.isNotBlank()) textParts.add(it) }
+                    }
+                    runCatching { obj["functionCall"]?.jsonObject }.getOrNull()?.let { functionCalls.add(it) }
+                }
+                if (textParts.isNotEmpty()) {
+                    finalReply = if (finalReply.isBlank()) {
+                        textParts.joinToString("\n")
+                    } else {
+                        "$finalReply\n\n${textParts.joinToString("\n")}"
+                    }
+                }
+
+                if (functionCalls.isEmpty()) {
+                    return@withContext AgentRunResult(
+                        assistantReply = finalReply.ifBlank { "Готово. Проверьте предложенные действия ниже." },
+                        toolTraces = traces,
+                        proposedPatches = proposedPatches
+                    )
+                }
+
+                val functionResponses = mutableListOf<JsonObject>()
+                for (call in functionCalls) {
+                    val fnName = call["name"]?.jsonPrimitive?.contentOrNull ?: continue
+                    onTrace("Выполняю инструмент: $fnName…")
+                    val args = runCatching { call["args"]?.jsonObject }.getOrNull() ?: JsonObject(emptyMap())
+                    val (resultObj, traceMsg, patchProposal) = executeToolCall(
+                        fnName = fnName,
+                        args = args,
+                        projectDir = projectDir,
+                        recentLogs = recentLogs
+                    )
+                    if (traceMsg != null) {
+                        traces.add(traceMsg)
+                        onTrace(traceMsg)
+                    }
+                    if (patchProposal != null) {
+                        proposedPatches.add(patchProposal)
+                    }
+                    functionResponses.add(
+                        buildJsonObject {
+                            put("functionResponse", buildJsonObject {
+                                put("name", fnName)
+                                put("response", resultObj)
+                            })
+                        }
+                    )
+                }
+
+                contents.add(
+                    buildJsonObject {
+                        put("role", "user")
+                        put("parts", JsonArray(functionResponses))
                     }
                 )
+                step++
             }
 
-            contents.add(
-                buildJsonObject {
-                    put("role", "user")
-                    put("parts", JsonArray(functionResponses))
-                }
+            AgentRunResult(
+                assistantReply = finalReply.ifBlank { "Достигнут лимит шагов анализа (8). Уточните задачу или проверьте карточки правок." },
+                toolTraces = traces,
+                proposedPatches = proposedPatches
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AgentRunResult(
+                assistantReply = finalReply,
+                toolTraces = traces,
+                proposedPatches = proposedPatches,
+                errorMessage = "Ошибка обработки ответа Gemini ($cleanModel): ${t.message ?: t::class.simpleName}"
             )
         }
-
-        AgentRunResult(
-            assistantReply = finalReply.ifBlank { "Достигнут лимит шагов анализа (8). Уточните задачу или проверьте карточки правок." },
-            toolTraces = traces,
-            proposedPatches = proposedPatches
-        )
     }
 
     suspend fun applyApprovedPatch(

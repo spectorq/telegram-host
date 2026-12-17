@@ -20,30 +20,23 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,13 +50,18 @@ import com.example.core.model.BotRunState
 import com.example.core.model.EngineMode
 import com.example.core.model.ProjectFileItem
 import com.example.data.db.BotProfileEntity
+import com.example.ui.components.BotEditorDialog
 import com.example.ui.components.GlassSurfaceCard
 import com.example.ui.theme.AppIcons
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.TeleMColors
-import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
+
+private enum class ProjectWorkspaceTab(val label: String) {
+    FILES("Файлы проекта"),
+    ARCHIVE("Архив (ZIP)")
+}
 
 @Composable
 fun ProjectsAndFilesScreen(
@@ -103,12 +101,15 @@ fun ProjectsAndFilesScreen(
 ) {
     var showRunningZipWarning by remember { mutableStateOf(false) }
     var pendingZipShare by remember { mutableStateOf(false) }
+    var botPendingDelete by remember { mutableStateOf<BotProfileEntity?>(null) }
+    var workspaceTab by remember(activeBot?.id) { mutableStateOf(ProjectWorkspaceTab.FILES) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Header
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -122,7 +123,7 @@ fun ProjectsAndFilesScreen(
                         color = TeleMColors.TextPrimary
                     )
                     Text(
-                        text = "Живые папки без копирования • как в Termux",
+                        text = "Раздельные рабочие области • без копирования",
                         style = MaterialTheme.typography.bodySmall,
                         color = TeleMColors.TextSecondary
                     )
@@ -162,13 +163,13 @@ fun ProjectsAndFilesScreen(
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = "Пока нет подключённых папок",
+                            text = "Пока нет подключённых проектов",
                             style = MaterialTheme.typography.titleMedium,
                             color = TeleMColors.TextPrimary
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Укажите папку с ботом (например /storage/emulated/0/Aa/mybot) и имя главного .py файла — файлы будут читаться и меняться прямо на месте.",
+                            text = "Укажите папку с ботом (например /storage/emulated/0/Aa/mybot) и имя главного .py файла — каждый проект будет открываться в своём отдельном разделе.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TeleMColors.TextSecondary
                         )
@@ -176,267 +177,449 @@ fun ProjectsAndFilesScreen(
                 }
             }
         } else {
-            items(bots, key = { it.id }) { bot ->
-                val selected = bot.id == activeBot?.id
-                GlassSurfaceCard(
-                    modifier = Modifier.fillMaxWidth(),
-                    borderColor = if (selected) TeleMColors.AmberPrimary else TeleMColors.CardBorder,
-                    onClick = { onSelectBot(bot.id) },
-                    testTag = "bot_card_${bot.id}"
-                ) {
-                    Column(
+            // 1. Project Section Tabs: each project has its own isolated section
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Разделы проектов (${bots.size})",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = TeleMColors.TextSecondary
+                    )
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(14.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = bot.name,
-                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                        color = TeleMColors.TextPrimary
+                        bots.forEachIndexed { index, bot ->
+                            val isSelected = bot.id == activeBot?.id
+                            val isBotRunning = isSelected && (
+                                botRunState == BotRunState.RUNNING ||
+                                    botRunState == BotRunState.RESTARTING
+                                )
+                            Row(
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(
+                                        if (isSelected) TeleMColors.AmberPrimary.copy(alpha = 0.2f)
+                                        else TeleMColors.CardSurface
                                     )
-                                    if (selected) {
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .background(TeleMColors.AmberPrimary.copy(alpha = 0.2f))
-                                                .padding(horizontal = 6.dp, vertical = 2.dp)
-                                        ) {
-                                            Text(
-                                                text = "Активный",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = TeleMColors.AmberPrimary
-                                            )
-                                        }
-                                    }
-                                }
-                                Spacer(modifier = Modifier.height(3.dp))
-                                Text(
-                                    text = "Скрипт: ${bot.entryFile}",
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
-                                    color = TeleMColors.AmberBright
+                                    .border(
+                                        1.dp,
+                                        if (isSelected) TeleMColors.AmberPrimary else TeleMColors.CardBorder,
+                                        RoundedCornerShape(14.dp)
+                                    )
+                                    .testTag("bot_section_tab_${bot.id}")
+                                    .clickable { onSelectBot(bot.id) }
+                                    .padding(horizontal = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            when {
+                                                isBotRunning -> TeleMColors.OnlineGreen
+                                                isSelected -> TeleMColors.AmberPrimary
+                                                else -> TeleMColors.TextMuted
+                                            }
+                                        )
                                 )
                                 Text(
-                                    text = bot.projectDir,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily, fontSize = 11.sp),
-                                    color = TeleMColors.TextSecondary,
+                                    text = "${index + 1}. ${bot.name}",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                    ),
+                                    color = if (isSelected) TeleMColors.AmberBright else TeleMColors.TextPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            TextButton(
-                                onClick = { onOpenEditBot(bot) },
-                                modifier = Modifier.height(48.dp)
-                            ) {
-                                Text("Изм.", color = TeleMColors.AmberPrimary)
-                            }
-                            IconButton(onClick = { onDeleteBot(bot.id) }) {
-                                Icon(
-                                    AppIcons.Delete,
-                                    contentDescription = "Удалить профиль",
-                                    tint = TeleMColors.ErrorRed,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
                         }
                     }
                 }
             }
-        }
 
-        // ZIP Export / Import bar for active project
-        if (activeBot != null) {
-            item {
-                GlassSurfaceCard(
-                    modifier = Modifier.fillMaxWidth(),
-                    borderColor = TeleMColors.CardBorderWarm
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+            // 2. Selected Project Workspace Summary Card
+            if (activeBot != null) {
+                item {
+                    GlassSurfaceCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        borderColor = TeleMColors.AmberPrimary.copy(alpha = 0.7f),
+                        testTag = "bot_card_${activeBot.id}"
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "Архив папки проекта (ZIP)",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = TeleMColors.TextPrimary,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (isZipBusy) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = TeleMColors.AmberPrimary
-                                )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = activeBot.name,
+                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = TeleMColors.TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(TeleMColors.AmberPrimary.copy(alpha = 0.18f))
+                                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(
+                                                text = activeBot.engineMode.shortTag,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = TeleMColors.AmberBright
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = "Скрипт: ${activeBot.entryFile}",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
+                                        color = TeleMColors.AmberBright
+                                    )
+                                    Text(
+                                        text = activeBot.projectDir,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontFamily = MonoFontFamily,
+                                            fontSize = 11.sp
+                                        ),
+                                        color = TeleMColors.TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { onOpenEditBot(activeBot) },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("edit_bot_button")
+                                ) {
+                                    Text("Изм.", color = TeleMColors.AmberPrimary, fontWeight = FontWeight.SemiBold)
+                                }
+                                IconButton(
+                                    onClick = { botPendingDelete = activeBot },
+                                    modifier = Modifier.testTag("delete_bot_button")
+                                ) {
+                                    Icon(
+                                        AppIcons.Delete,
+                                        contentDescription = "Убрать проект из списка",
+                                        tint = TeleMColors.ErrorRed,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
-                        Text(
-                            text = "Упаковывает все .py, .env, .db и .db-wal из живой папки в Download/TeleM-Host/",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TeleMColors.TextSecondary
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(
-                                onClick = {
-                                    if (botRunState == BotRunState.RUNNING) {
-                                        pendingZipShare = false
-                                        showRunningZipWarning = true
-                                    } else {
-                                        onExportZip(false)
-                                    }
-                                },
-                                enabled = !isZipBusy,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = TeleMColors.AmberPrimary,
-                                    contentColor = TeleMColors.OnAmberDark
-                                ),
-                                shape = RoundedCornerShape(12.dp),
+                    }
+                }
+
+                // 3. Sub-section switcher inside selected project (Files vs ZIP)
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(TeleMColors.CardSurface)
+                            .border(1.dp, TeleMColors.CardBorder, RoundedCornerShape(14.dp))
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ProjectWorkspaceTab.entries.forEach { tab ->
+                            val selected = workspaceTab == tab
+                            Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
-                                    .testTag("download_zip_button")
+                                    .clip(RoundedCornerShape(11.dp))
+                                    .background(
+                                        if (selected) TeleMColors.AmberPrimary.copy(alpha = 0.2f)
+                                        else TeleMColors.CardSurface
+                                    )
+                                    .border(
+                                        1.dp,
+                                        if (selected) TeleMColors.AmberPrimary else TeleMColors.CardBorder.copy(alpha = 0.35f),
+                                        RoundedCornerShape(11.dp)
+                                    )
+                                    .testTag("workspace_tab_${tab.name.lowercase()}")
+                                    .clickable { workspaceTab = tab },
+                                contentAlignment = Alignment.Center
                             ) {
-                                Icon(AppIcons.DownloadZip, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Скачать ZIP", fontWeight = FontWeight.Bold, maxLines = 1)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    if (botRunState == BotRunState.RUNNING) {
-                                        pendingZipShare = true
-                                        showRunningZipWarning = true
-                                    } else {
-                                        onExportZip(true)
-                                    }
-                                },
-                                enabled = !isZipBusy,
-                                border = BorderStroke(1.dp, TeleMColors.CardBorderWarm),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.height(48.dp)
-                            ) {
-                                Text("Отправить", color = TeleMColors.TextPrimary)
-                            }
-                        }
-                        OutlinedButton(
-                            onClick = onRequestImportZip,
-                            enabled = !isZipBusy,
-                            border = BorderStroke(1.dp, TeleMColors.CardBorder),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("unpack_zip_button")
-                        ) {
-                            Icon(
-                                AppIcons.UploadZip,
-                                contentDescription = null,
-                                tint = TeleMColors.AmberPrimary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Распаковать ZIP прямо в папку проекта", color = TeleMColors.TextPrimary)
-                        }
-                    }
-                }
-            }
-
-            // Live Folder Explorer
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Живые файлы на диске",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = TeleMColors.TextPrimary
-                        )
-                        Text(
-                            text = if (browseSubPath.isBlank()) activeBot.projectDir else "${activeBot.projectDir}/$browseSubPath",
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily, fontSize = 11.sp),
-                            color = TeleMColors.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (browseSubPath.isNotBlank()) {
-                        TextButton(
-                            onClick = {
-                                val parent = File(browseSubPath).parent ?: ""
-                                onRefreshLiveFiles(parent)
-                            },
-                            modifier = Modifier.height(48.dp)
-                        ) {
-                            Text("↑ Вверх", color = TeleMColors.AmberPrimary)
-                        }
-                    }
-                    IconButton(onClick = { onRefreshLiveFiles(browseSubPath) }) {
-                        Icon(AppIcons.Refresh, contentDescription = "Обновить", tint = TeleMColors.AmberPrimary)
-                    }
-                }
-            }
-
-            if (liveFiles.isEmpty()) {
-                item {
-                    GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            text = "Файлы не видны (проверьте разрешение «Доступ ко всем файлам» в Настройках или путь к папке).",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TeleMColors.TextSecondary,
-                            modifier = Modifier.padding(14.dp)
-                        )
-                    }
-                }
-            } else {
-                items(liveFiles, key = { it.absolutePath }) { item ->
-                    GlassSurfaceCard(
-                        modifier = Modifier.fillMaxWidth(),
-                        cornerRadius = 14.dp,
-                        onClick = { onOpenFile(item) }
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = if (item.isDirectory) AppIcons.Folder else AppIcons.FileCode,
-                                contentDescription = null,
-                                tint = if (item.isDirectory) TeleMColors.AmberPrimary else TeleMColors.TextSecondary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Text(
-                                text = if (item.isDirectory) "${item.name}/" else item.name,
-                                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
-                                color = TeleMColors.TextPrimary,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (!item.isDirectory) {
                                 Text(
-                                    text = formatFileSize(item.sizeBytes),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TeleMColors.TextSecondary
+                                    text = tab.label,
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                    ),
+                                    color = if (selected) TeleMColors.AmberBright else TeleMColors.TextSecondary,
+                                    maxLines = 1
                                 )
+                            }
+                        }
+                    }
+                }
+
+                when (workspaceTab) {
+                    ProjectWorkspaceTab.FILES -> {
+                        item {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Файлы раздела «${activeBot.name}»",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = TeleMColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (browseSubPath.isBlank()) activeBot.projectDir
+                                        else "${activeBot.projectDir}/$browseSubPath",
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontFamily = MonoFontFamily,
+                                            fontSize = 11.sp
+                                        ),
+                                        color = TeleMColors.TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (browseSubPath.isNotBlank()) {
+                                    TextButton(
+                                        onClick = {
+                                            val parent = File(browseSubPath).parent ?: ""
+                                            onRefreshLiveFiles(parent)
+                                        },
+                                        modifier = Modifier.height(48.dp)
+                                    ) {
+                                        Text("↑ Вверх", color = TeleMColors.AmberPrimary)
+                                    }
+                                }
+                                IconButton(onClick = { onRefreshLiveFiles(browseSubPath) }) {
+                                    Icon(
+                                        AppIcons.Refresh,
+                                        contentDescription = "Обновить",
+                                        tint = TeleMColors.AmberPrimary
+                                    )
+                                }
+                            }
+                        }
+
+                        if (liveFiles.isEmpty()) {
+                            item {
+                                GlassSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        text = "Файлы не видны (проверьте разрешение «Доступ ко всем файлам» в Настройках или путь к папке).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TeleMColors.TextSecondary,
+                                        modifier = Modifier.padding(14.dp)
+                                    )
+                                }
+                            }
+                        } else {
+                            items(liveFiles, key = { it.absolutePath }) { item ->
+                                GlassSurfaceCard(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    cornerRadius = 14.dp,
+                                    onClick = { onOpenFile(item) }
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = if (item.isDirectory) AppIcons.Folder else AppIcons.FileCode,
+                                            contentDescription = null,
+                                            tint = if (item.isDirectory) TeleMColors.AmberPrimary else TeleMColors.TextSecondary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Text(
+                                            text = if (item.isDirectory) "${item.name}/" else item.name,
+                                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
+                                            color = TeleMColors.TextPrimary,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (!item.isDirectory) {
+                                            Text(
+                                                text = formatFileSize(item.sizeBytes),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = TeleMColors.TextSecondary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    ProjectWorkspaceTab.ARCHIVE -> {
+                        item {
+                            GlassSurfaceCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                borderColor = TeleMColors.CardBorderWarm
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = "ZIP для «${activeBot.name}»",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = TeleMColors.TextPrimary,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (isZipBusy) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(18.dp),
+                                                strokeWidth = 2.dp,
+                                                color = TeleMColors.AmberPrimary
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = "Упаковывает или распаковывает файлы только в папку этого проекта:\n${activeBot.projectDir}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TeleMColors.TextSecondary
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = {
+                                                if (botRunState == BotRunState.RUNNING) {
+                                                    pendingZipShare = false
+                                                    showRunningZipWarning = true
+                                                } else {
+                                                    onExportZip(false)
+                                                }
+                                            },
+                                            enabled = !isZipBusy,
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = TeleMColors.AmberPrimary,
+                                                contentColor = TeleMColors.OnAmberDark
+                                            ),
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("download_zip_button")
+                                        ) {
+                                            Icon(AppIcons.DownloadZip, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Скачать ZIP", fontWeight = FontWeight.Bold, maxLines = 1)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                if (botRunState == BotRunState.RUNNING) {
+                                                    pendingZipShare = true
+                                                    showRunningZipWarning = true
+                                                } else {
+                                                    onExportZip(true)
+                                                }
+                                            },
+                                            enabled = !isZipBusy,
+                                            border = BorderStroke(1.dp, TeleMColors.CardBorderWarm),
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.height(48.dp)
+                                        ) {
+                                            Text("Отправить", color = TeleMColors.TextPrimary)
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = onRequestImportZip,
+                                        enabled = !isZipBusy,
+                                        border = BorderStroke(1.dp, TeleMColors.CardBorder),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .testTag("unpack_zip_button")
+                                    ) {
+                                        Icon(
+                                            AppIcons.UploadZip,
+                                            contentDescription = null,
+                                            tint = TeleMColors.AmberPrimary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Распаковать ZIP в «${activeBot.name}»",
+                                            color = TeleMColors.TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    // Delete confirmation dialog (removes profile from TeleM - Host only; files stay untouched)
+    val toDelete = botPendingDelete
+    if (toDelete != null) {
+        AlertDialog(
+            onDismissRequest = { botPendingDelete = null },
+            containerColor = TeleMColors.CardSurfaceElevated,
+            title = {
+                Text(
+                    text = "Убрать проект из списка?",
+                    color = TeleMColors.TextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Проект «${toDelete.name}» будет убран только из TeleM - Host.\n\nФайлы и папка (${toDelete.projectDir}) на устройстве останутся полностью нетронутыми.",
+                    color = TeleMColors.TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val id = toDelete.id
+                        botPendingDelete = null
+                        onDeleteBot(id)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = TeleMColors.ErrorRed,
+                        contentColor = TeleMColors.TextPrimary
+                    ),
+                    modifier = Modifier.testTag("confirm_delete_bot_button")
+                ) {
+                    Text("Убрать", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { botPendingDelete = null }) {
+                    Text("Отмена", color = TeleMColors.TextSecondary)
+                }
+            }
+        )
     }
 
     if (showRunningZipWarning) {
@@ -522,222 +705,6 @@ fun ProjectsAndFilesScreen(
             onSave = onSaveBot
         )
     }
-}
-
-@Composable
-private fun BotEditorDialog(
-    editingBot: BotProfileEntity?,
-    pickedDirectoryPath: String?,
-    formatEnvLines: (String) -> String,
-    onRequestPickFolder: () -> Unit,
-    onFindEntryCandidates: suspend (String) -> List<String>,
-    onDismiss: () -> Unit,
-    onSave: (
-        id: Long?,
-        name: String,
-        dir: String,
-        entryFile: String,
-        arguments: String,
-        engineMode: EngineMode,
-        autoRestart: Boolean,
-        envText: String
-    ) -> Unit
-) {
-    val scope = rememberCoroutineScope()
-    var name by remember(editingBot) { mutableStateOf(editingBot?.name ?: "") }
-    var dirPath by remember(editingBot) { mutableStateOf(editingBot?.projectDir ?: "/storage/emulated/0/Aa/") }
-    var entryFile by remember(editingBot) { mutableStateOf(editingBot?.entryFile ?: "") }
-    var arguments by remember(editingBot) { mutableStateOf(editingBot?.arguments ?: "") }
-    var engineMode by remember(editingBot) { mutableStateOf(editingBot?.engineMode ?: EngineMode.EMBEDDED_PYTHON) }
-    var autoRestart by remember(editingBot) { mutableStateOf(editingBot?.autoRestart ?: true) }
-    var envText by remember(editingBot) {
-        mutableStateOf(editingBot?.let { formatEnvLines(it.envVarsJson) } ?: "")
-    }
-    var candidates by remember { mutableStateOf<List<String>>(emptyList()) }
-
-    LaunchedEffect(pickedDirectoryPath) {
-        if (!pickedDirectoryPath.isNullOrBlank()) {
-            dirPath = pickedDirectoryPath
-            if (name.isBlank()) name = File(pickedDirectoryPath).name
-            candidates = onFindEntryCandidates(pickedDirectoryPath)
-        }
-    }
-
-    LaunchedEffect(dirPath) {
-        if (File(dirPath).isDirectory) {
-            candidates = onFindEntryCandidates(dirPath)
-        }
-    }
-
-    val tfColors = OutlinedTextFieldDefaults.colors(
-        focusedBorderColor = TeleMColors.AmberPrimary,
-        unfocusedBorderColor = TeleMColors.CardBorder,
-        focusedTextColor = TeleMColors.TextPrimary,
-        unfocusedTextColor = TeleMColors.TextPrimary,
-        focusedLabelColor = TeleMColors.AmberPrimary,
-        unfocusedLabelColor = TeleMColors.TextSecondary
-    )
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = TeleMColors.CardSurfaceElevated,
-        title = {
-            Text(
-                text = if (editingBot == null) "Подключить папку бота" else "Редактировать проект",
-                color = TeleMColors.TextPrimary,
-                fontWeight = FontWeight.Bold
-            )
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Название проекта") },
-                    singleLine = true,
-                    colors = tfColors,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = dirPath,
-                    onValueChange = { dirPath = it },
-                    label = { Text("Живая папка на устройстве") },
-                    singleLine = true,
-                    colors = tfColors,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = onRequestPickFolder,
-                        border = BorderStroke(1.dp, TeleMColors.AmberPrimary.copy(alpha = 0.6f)),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                    ) {
-                        Text("Выбрать папку", color = TeleMColors.AmberPrimary)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch { candidates = onFindEntryCandidates(dirPath) }
-                        },
-                        border = BorderStroke(1.dp, TeleMColors.CardBorder),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.height(48.dp)
-                    ) {
-                        Text("Сканировать", color = TeleMColors.TextPrimary)
-                    }
-                }
-                OutlinedTextField(
-                    value = entryFile,
-                    onValueChange = { entryFile = it },
-                    label = { Text("Главный файл (любое имя .py)") },
-                    placeholder = { Text("Например: app.py или src/start.py") },
-                    singleLine = true,
-                    colors = tfColors,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("entry_file_input")
-                )
-                if (candidates.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        candidates.forEach { file ->
-                            FilterChip(
-                                selected = entryFile == file,
-                                onClick = { entryFile = file },
-                                label = { Text(file, fontFamily = MonoFontFamily, fontSize = 11.sp) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = TeleMColors.AmberPrimary.copy(alpha = 0.22f),
-                                    selectedLabelColor = TeleMColors.AmberBright
-                                )
-                            )
-                        }
-                    }
-                }
-                OutlinedTextField(
-                    value = arguments,
-                    onValueChange = { arguments = it },
-                    label = { Text("Аргументы запуска (необяз.)") },
-                    singleLine = true,
-                    colors = tfColors,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("Автоперезапуск при сбое", color = TeleMColors.TextPrimary, style = MaterialTheme.typography.bodyMedium)
-                    Switch(
-                        checked = autoRestart,
-                        onCheckedChange = { autoRestart = it },
-                        colors = SwitchDefaults.colors(checkedThumbColor = TeleMColors.OnAmberDark, checkedTrackColor = TeleMColors.AmberPrimary)
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    EngineMode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = engineMode == mode,
-                            onClick = { engineMode = mode },
-                            label = { Text(mode.shortTag, fontSize = 12.sp) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = TeleMColors.AmberPrimary.copy(alpha = 0.22f),
-                                selectedLabelColor = TeleMColors.AmberBright
-                            )
-                        )
-                    }
-                }
-                OutlinedTextField(
-                    value = envText,
-                    onValueChange = { envText = it },
-                    label = { Text("Переменные окружения (KEY=VALUE)") },
-                    placeholder = { Text("BOT_TOKEN=123456:ABC...") },
-                    minLines = 2,
-                    maxLines = 4,
-                    colors = tfColors,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    if (dirPath.isNotBlank() && entryFile.isNotBlank()) {
-                        onSave(editingBot?.id, name, dirPath, entryFile, arguments, engineMode, autoRestart, envText)
-                        onDismiss()
-                    }
-                },
-                enabled = dirPath.isNotBlank() && entryFile.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = TeleMColors.AmberPrimary,
-                    contentColor = TeleMColors.OnAmberDark
-                )
-            ) {
-                Text("Сохранить", fontWeight = FontWeight.Bold)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Отмена", color = TeleMColors.TextSecondary)
-            }
-        }
-    )
 }
 
 private fun formatFileSize(bytes: Long): String = when {

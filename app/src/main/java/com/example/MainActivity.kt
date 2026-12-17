@@ -24,17 +24,26 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.core.model.AppTab
+import com.example.core.model.EngineMode
 import com.example.data.db.BotProfileEntity
+import com.example.engine.termux.TermuxBridgeManager
 import com.example.ui.TeleMHostViewModel
 import com.example.ui.UiEffect
 import com.example.ui.components.TeleMAmbientBackground
@@ -45,7 +54,6 @@ import com.example.ui.screens.MonitorLogsScreen
 import com.example.ui.screens.ProjectsAndFilesScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TerminalScreen
-import com.example.ui.theme.TeleMColors
 import com.example.ui.theme.TeleMHostTheme
 
 class MainActivity : ComponentActivity() {
@@ -82,6 +90,7 @@ class MainActivity : ComponentActivity() {
                 val termDir by viewModel.terminalWorkingDir.collectAsStateWithLifecycle()
                 val termBlocks by viewModel.terminalBlocks.collectAsStateWithLifecycle()
                 val isTermBusy by viewModel.isTerminalBusy.collectAsStateWithLifecycle()
+                val terminalBackend by viewModel.terminalBackend.collectAsStateWithLifecycle()
                 val installedPackages by viewModel.installedPackages.collectAsStateWithLifecycle()
 
                 val showAiAgent by viewModel.showAiAgentSheet.collectAsStateWithLifecycle()
@@ -96,9 +105,38 @@ class MainActivity : ComponentActivity() {
                 val modelFetchError by viewModel.modelFetchError.collectAsStateWithLifecycle()
                 val pendingPhotoPath by viewModel.pendingPhotoPath.collectAsStateWithLifecycle()
 
+                @Suppress("DEPRECATION")
+                val clipboard = LocalClipboardManager.current
+                val lifecycleOwner = LocalLifecycleOwner.current
+                var envRefreshTick by remember { mutableIntStateOf(0) }
+
+                DisposableEffect(lifecycleOwner) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME) {
+                            envRefreshTick++
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                }
+
+                val termuxInstalled = remember(envRefreshTick) { viewModel.isTermuxInstalled() }
+                val hasTermuxPermission = remember(envRefreshTick) { viewModel.hasTermuxPermission() }
+
                 val notificationPermLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestPermission()
                 ) { _ -> }
+
+                val termuxPermLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    envRefreshTick++
+                    if (granted) {
+                        viewModel.showMessage("Доступ к Termux RUN_COMMAND выдан ✅")
+                    } else {
+                        viewModel.showMessage("Разрешение не выдано — откройте Настройки приложения → Разрешения")
+                    }
+                }
 
                 val folderPickerLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.OpenDocumentTree()
@@ -238,29 +276,64 @@ class MainActivity : ComponentActivity() {
                                     blocks = termBlocks,
                                     isBusy = isTermBusy,
                                     installedPackages = installedPackages,
+                                    terminalBackend = terminalBackend,
+                                    termuxInstalled = termuxInstalled,
+                                    hasTermuxPermission = hasTermuxPermission,
+                                    onSelectBackend = { viewModel.setTerminalBackend(it) },
+                                    onRequestTermuxPermission = {
+                                        termuxPermLauncher.launch(TermuxBridgeManager.PERMISSION_RUN_COMMAND)
+                                    },
+                                    onOpenTermuxApp = { viewModel.openTermuxApp() },
+                                    onCopyCommand = { label, cmd ->
+                                        clipboard.setText(AnnotatedString(cmd))
+                                        viewModel.showMessage(label)
+                                    },
                                     onRunCommand = { cmd -> viewModel.runTerminalCommand(cmd) },
                                     onRefreshPackages = { viewModel.refreshInstalledPackages() }
                                 )
 
-                                AppTab.MONITOR -> MonitorLogsScreen(
-                                    logs = logs,
-                                    telemetry = telemetry,
-                                    onClearLogs = { viewModel.clearLogs() },
-                                    onShareLogs = { viewModel.shareLogs() },
-                                    onRestartBot = { viewModel.restartActiveBot() },
-                                    onExplainErrorsInAi = { viewModel.explainErrorsWithAiAgent() }
-                                )
+                                AppTab.MONITOR -> {
+                                    val needsTermuxHint = remember(logs, activeBot) {
+                                        activeBot?.engineMode == EngineMode.EMBEDDED_PYTHON &&
+                                            logs.takeLast(35).any { entry ->
+                                                entry.message.contains("ImportError", ignoreCase = true) ||
+                                                    entry.message.contains("ModuleNotFoundError", ignoreCase = true) ||
+                                                    entry.message.contains("BaseMiddleware", ignoreCase = true)
+                                            }
+                                    }
+                                    MonitorLogsScreen(
+                                        logs = logs,
+                                        telemetry = telemetry,
+                                        showTermuxSwitchBanner = needsTermuxHint,
+                                        onSwitchToTermux = { viewModel.switchActiveBotToTermuxAndStart() },
+                                        onClearLogs = { viewModel.clearLogs() },
+                                        onShareLogs = { viewModel.shareLogs() },
+                                        onRestartBot = { viewModel.restartActiveBot() },
+                                        onExplainErrorsInAi = { viewModel.explainErrorsWithAiAgent() }
+                                    )
+                                }
 
                                 AppTab.SETTINGS -> {
                                     val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-                                    val ignoringBattery = pm?.isIgnoringBatteryOptimizations(packageName) == true
+                                    val ignoringBattery = remember(envRefreshTick) {
+                                        pm?.isIgnoringBatteryOptimizations(packageName) == true
+                                    }
+                                    val hasAllFiles = remember(envRefreshTick) {
+                                        viewModel.storageManager.hasAllFilesPermission()
+                                    }
                                     SettingsScreen(
                                         settings = settings,
-                                        hasAllFilesAccess = viewModel.storageManager.hasAllFilesPermission(),
+                                        hasAllFilesAccess = hasAllFiles,
                                         isBatteryOptimizedIgnored = ignoringBattery,
+                                        termuxInstalled = termuxInstalled,
+                                        hasTermuxPermission = hasTermuxPermission,
                                         maskedGeminiKey = viewModel.maskedSavedGeminiKey(),
                                         onRequestAllFilesAccess = { openAllFilesPermissionSettings() },
                                         onRequestIgnoreBatteryOpt = { openBatteryOptimizationSettings() },
+                                        onRequestTermuxPermission = {
+                                            termuxPermLauncher.launch(TermuxBridgeManager.PERMISSION_RUN_COMMAND)
+                                        },
+                                        onOpenTermuxApp = { viewModel.openTermuxApp() },
                                         onToggleWakeLock = { viewModel.setKeepWakeLock(it) },
                                         onChangeMaxRetries = { viewModel.setMaxRestartRetries(it) },
                                         onOpenAiAgentSettings = { viewModel.setAiAgentVisible(true) },
@@ -299,6 +372,7 @@ class MainActivity : ComponentActivity() {
                             },
                             onClearPendingPhoto = { viewModel.clearPendingPhoto() },
                             onSendMessage = { viewModel.sendAiMessage(it) },
+                            onCancelThinking = { viewModel.cancelAiMessage() },
                             onApprovePatch = { msg, restart -> viewModel.approvePatchMessage(msg, restart) },
                             onRejectPatch = { msg -> viewModel.rejectPatchMessage(msg) }
                         )

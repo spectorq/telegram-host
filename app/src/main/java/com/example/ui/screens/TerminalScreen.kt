@@ -2,6 +2,8 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +26,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -48,6 +52,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.model.PythonPackageInfo
+import com.example.core.model.TerminalBackend
+import com.example.engine.termux.TermuxBridgeManager
 import com.example.ui.TerminalBlock
 import com.example.ui.components.GlassSurfaceCard
 import com.example.ui.theme.AppIcons
@@ -60,6 +66,13 @@ fun TerminalScreen(
     blocks: List<TerminalBlock>,
     isBusy: Boolean,
     installedPackages: List<PythonPackageInfo>,
+    terminalBackend: TerminalBackend,
+    termuxInstalled: Boolean,
+    hasTermuxPermission: Boolean,
+    onSelectBackend: (TerminalBackend) -> Unit,
+    onRequestTermuxPermission: () -> Unit,
+    onOpenTermuxApp: () -> Unit,
+    onCopyCommand: (label: String, command: String) -> Unit,
     onRunCommand: (String) -> Unit,
     onRefreshPackages: () -> Unit
 ) {
@@ -114,17 +127,159 @@ fun TerminalScreen(
             }
         }
 
+        // Terminal backend selector: Embedded Python vs Termux
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(TeleMColors.CardSurface)
+                .border(1.dp, TeleMColors.CardBorder, RoundedCornerShape(14.dp))
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            TerminalBackend.entries.forEach { mode ->
+                val selected = terminalBackend == mode
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(
+                            if (selected) TeleMColors.AmberPrimary.copy(alpha = 0.22f)
+                            else TeleMColors.CardSurface
+                        )
+                        .border(
+                            1.dp,
+                            if (selected) TeleMColors.AmberPrimary else TeleMColors.CardBorder.copy(alpha = 0.4f),
+                            RoundedCornerShape(11.dp)
+                        )
+                        .testTag("terminal_backend_${mode.name.lowercase()}")
+                        .clickable { onSelectBackend(mode) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = mode.label,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                        ),
+                        color = if (selected) TeleMColors.AmberBright else TeleMColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        // Termux helper strip when Termux backend is active
+        if (terminalBackend == TerminalBackend.TERMUX) {
+            GlassSurfaceCard(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 14.dp,
+                borderColor = if (!termuxInstalled || !hasTermuxPermission) {
+                    TeleMColors.WarningGold.copy(alpha = 0.55f)
+                } else {
+                    TeleMColors.CardBorderWarm
+                }
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val statusLine = when {
+                        !termuxInstalled -> "Termux не найден — установите Termux (GitHub / F-Droid) для aiogram 3 и C/Rust-пакетов."
+                        !hasTermuxPermission -> "Выдайте разрешение RUN_COMMAND, чтобы выполнять команды в Termux прямо отсюда."
+                        else -> "Termux подключён ✅ Выполняются нативные команды bash/python3/pip."
+                    }
+                    Text(
+                        text = statusLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = when {
+                            !termuxInstalled -> TeleMColors.ErrorRed
+                            !hasTermuxPermission -> TeleMColors.WarningGold
+                            else -> TeleMColors.OnlineGreen
+                        }
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (termuxInstalled && !hasTermuxPermission) {
+                            Button(
+                                onClick = onRequestTermuxPermission,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = TeleMColors.AmberPrimary,
+                                    contentColor = TeleMColors.OnAmberDark
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("grant_termux_perm_button")
+                            ) {
+                                Text("Выдать доступ", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        }
+                        if (termuxInstalled) {
+                            OutlinedButton(
+                                onClick = {
+                                    onCopyCommand(
+                                        "Команда настройки Termux скопирована — вставьте в Termux",
+                                        TermuxBridgeManager.TERMUX_SETUP_ONE_LINER
+                                    )
+                                    onOpenTermuxApp()
+                                },
+                                border = BorderStroke(1.dp, TeleMColors.AmberPrimary),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("setup_termux_button")
+                            ) {
+                                Text("Настроить Termux", color = TeleMColors.AmberPrimary, fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    onCopyCommand(
+                                        "Команда установки aiogram 3 скопирована",
+                                        TermuxBridgeManager.TERMUX_INSTALL_AIOGRAM3_CMD
+                                    )
+                                },
+                                border = BorderStroke(1.dp, TeleMColors.CardBorderWarm),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Text("Команда aiogram 3", color = TeleMColors.TextPrimary, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Quick command chips
-        val quickCommands = listOf(
-            "pip list" to "pip list",
-            "pip install " to "pip install ",
-            "pip -U" to "pip install --upgrade ",
-            "ls" to "ls",
-            "python --version" to "python --version",
-            "heredoc" to "python << 'EOF'\nimport os\nprint('cwd:', os.getcwd())\nEOF",
-            "zip-export" to "zip-export",
-            "clear" to "clear"
-        )
+        val quickCommands = if (terminalBackend == TerminalBackend.TERMUX) {
+            listOf(
+                "pkg install python" to "pkg update -y && pkg install -y python",
+                "pip install aiogram" to "pip install -U aiogram aiohttp aiosqlite",
+                "pip list" to "pip list",
+                "python3 --version" to "python3 --version",
+                "ls -la" to "ls -la",
+                "clear" to "clear"
+            )
+        } else {
+            listOf(
+                "pip list" to "pip list",
+                "pip install " to "pip install ",
+                "pip -U" to "pip install --upgrade ",
+                "ls" to "ls",
+                "python --version" to "python --version",
+                "heredoc" to "python << 'EOF'\nimport os\nprint('cwd:', os.getcwd())\nEOF",
+                "zip-export" to "zip-export",
+                "clear" to "clear"
+            )
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()

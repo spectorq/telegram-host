@@ -27,6 +27,7 @@ import com.example.data.db.TeleMDatabase
 import com.example.engine.python.PythonLogListener
 import com.example.engine.python.PythonRuntimeManager
 import com.example.engine.telemetry.SystemTelemetrySampler
+import com.example.engine.termux.TermuxBridgeManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -140,6 +141,10 @@ class BotHostForegroundService : Service() {
     private var currentBotId: Long = -1L
     private var currentKeepWakeLock: Boolean = true
     private var currentMaxRetries: Int = 5
+    @Volatile
+    private var activeTermuxPidFile: String? = null
+    @Volatile
+    private var activeTermuxWorkDir: String? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -332,30 +337,85 @@ class BotHostForegroundService : Service() {
         }
     }
 
-    private fun launchViaTermuxBridge(bot: BotProfileEntity) {
-        val commandText = buildString {
-            append("cd '").append(bot.projectDir.replace("'", "'\\''")).append("' && ")
-            append("python3 '").append(bot.entryFile.replace("'", "'\\''")).append("'")
-            if (bot.arguments.isNotBlank()) append(" ").append(bot.arguments)
+    private suspend fun launchViaTermuxBridge(bot: BotProfileEntity) {
+        if (!TermuxBridgeManager.isTermuxInstalled(applicationContext)) {
+            val msg = "Termux не установлен на устройстве (com.termux не найден)"
+            appendExternalLog(LogLevel.ERR, msg)
+            _runtimeState.value = BotRuntimeSnapshot(
+                state = BotRunState.ERROR,
+                activeBotId = bot.id,
+                activeBotName = bot.name,
+                activeEntryFile = bot.entryFile,
+                activeProjectDir = bot.projectDir,
+                engineMode = bot.engineMode,
+                statusDetail = msg
+            )
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
         }
-        val intent = Intent().apply {
-            setClassName("com.termux", "com.termux.app.RunCommandService")
-            action = "com.termux.RUN_COMMAND"
-            putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash")
-            putExtra("com.termux.RUN_COMMAND_ARGUMENTS", arrayOf("-lc", commandText))
-            putExtra("com.termux.RUN_COMMAND_WORKDIR", bot.projectDir)
-            putExtra("com.termux.RUN_COMMAND_BACKGROUND", false)
+        if (!TermuxBridgeManager.hasRunCommandPermission(applicationContext)) {
+            val msg = "Нет разрешения Termux RUN_COMMAND — откройте «Настройки» или вкладку «Терминал» и выдайте разрешение"
+            appendExternalLog(LogLevel.ERR, msg)
+            _runtimeState.value = BotRuntimeSnapshot(
+                state = BotRunState.ERROR,
+                activeBotId = bot.id,
+                activeBotName = bot.name,
+                activeEntryFile = bot.entryFile,
+                activeProjectDir = bot.projectDir,
+                engineMode = bot.engineMode,
+                statusDetail = msg
+            )
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
         }
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(intent)
-            } else {
-                startService(intent)
+
+        if (currentKeepWakeLock) acquireWakeLock() else releaseWakeLock()
+        telemetrySampler.resetSessionTraffic()
+
+        val logFile = File(bot.projectDir, ".telem_termux.log")
+        val pidFile = File(bot.projectDir, ".telem_termux.pid")
+        activeTermuxPidFile = pidFile.absolutePath
+        activeTermuxWorkDir = bot.projectDir
+
+        var attempt = 0
+        val backoffMs = longArrayOf(2_000L, 5_000L, 10_000L, 15_000L)
+        val exitMarker = "__TELEM_BOT_EXIT__:"
+
+        while (kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive == true && !stopRequestedByUser) {
+            val startedAt = System.currentTimeMillis()
+            val script = TermuxBridgeManager.buildBotLaunchScript(
+                projectDir = bot.projectDir,
+                entryFile = bot.entryFile,
+                arguments = bot.arguments,
+                envVarsJson = bot.envVarsJson,
+                logFilePath = logFile.absolutePath,
+                pidFilePath = pidFile.absolutePath,
+                exitMarkerPrefix = exitMarker
+            )
+
+            val sendRes = TermuxBridgeManager.sendTermuxCommandIntent(
+                context = applicationContext,
+                bashScript = script,
+                workingDir = bot.projectDir,
+                background = true
+            )
+            if (sendRes.isFailure) {
+                val msg = "Не удалось запустить в Termux: ${sendRes.exceptionOrNull()?.message}"
+                appendExternalLog(LogLevel.ERR, msg)
+                _runtimeState.value = _runtimeState.value.copy(
+                    state = BotRunState.ERROR,
+                    statusDetail = msg
+                )
+                activeTermuxPidFile = null
+                activeTermuxWorkDir = null
+                releaseWakeLock()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return
             }
-            appendExternalLog(LogLevel.INFO, "Передано в Termux: $commandText")
-            serviceScope.launch {
-                recordRecentEvent("Запуск в Termux: ${bot.name}", EventTone.INFO)
-            }
+
             _runtimeState.value = BotRuntimeSnapshot(
                 state = BotRunState.RUNNING,
                 activeBotId = bot.id,
@@ -363,27 +423,142 @@ class BotHostForegroundService : Service() {
                 activeEntryFile = bot.entryFile,
                 activeProjectDir = bot.projectDir,
                 engineMode = bot.engineMode,
-                startedAtMillis = System.currentTimeMillis(),
-                statusDetail = "Передано в Termux Bridge"
+                startedAtMillis = startedAt,
+                sessionRestarts = attempt,
+                statusDetail = "Работает через Termux"
             )
+            database.botProfileDao().updateLastRun(bot.id, startedAt)
             updateNotification(
                 title = getString(R.string.notification_bot_running_title),
-                subtitle = "${bot.name} (Termux)"
+                subtitle = "${bot.name} (Termux) • ${bot.entryFile}"
             )
-        }.onFailure { err ->
-            val msg = "Termux недоступен или не разрешён RUN_COMMAND: ${err.message}"
-            appendExternalLog(LogLevel.ERR, msg)
+            if (attempt == 0) {
+                appendExternalLog(LogLevel.INFO, "▶ Запуск в Termux: ${bot.name} (${bot.entryFile})")
+                recordRecentEvent("Запуск в Termux: ${bot.name}", EventTone.SUCCESS)
+            } else {
+                appendExternalLog(LogLevel.WARN, "↻ Автоперезапуск в Termux #$attempt (${bot.entryFile})")
+                recordRecentEvent("Перезапуск Termux #$attempt: ${bot.name}", EventTone.WARNING)
+            }
+
+            var readBytes = 0L
+            var warnedNoLog = false
+            var exitCode: Int? = null
+            var partialBuf = ""
+
+            while (!stopRequestedByUser) {
+                if (logFile.exists()) {
+                    val len = logFile.length()
+                    if (len < readBytes) {
+                        readBytes = 0L
+                        partialBuf = ""
+                    }
+                    if (len > readBytes) {
+                        val chunk = runCatching {
+                            java.io.RandomAccessFile(logFile, "r").use { raf ->
+                                raf.seek(readBytes)
+                                val toRead = (len - readBytes).toInt().coerceAtMost(64 * 1024)
+                                val bytes = ByteArray(toRead)
+                                val actuallyRead = raf.read(bytes)
+                                if (actuallyRead > 0) {
+                                    readBytes += actuallyRead
+                                    String(bytes, 0, actuallyRead, Charsets.UTF_8)
+                                } else {
+                                    ""
+                                }
+                            }
+                        }.getOrDefault("")
+
+                        if (chunk.isNotEmpty()) {
+                            partialBuf += chunk
+                            val lines = partialBuf.split('\n')
+                            partialBuf = lines.last()
+                            for (i in 0 until lines.size - 1) {
+                                val line = lines[i].trimEnd('\r')
+                                if (line.startsWith(exitMarker)) {
+                                    exitCode = line.removePrefix(exitMarker).trim().toIntOrNull() ?: 1
+                                } else if (line.isNotBlank()) {
+                                    val upper = line.uppercase()
+                                    val lvl = when {
+                                        "TRACEBACK" in upper || "ERROR" in upper || "EXCEPTION" in upper || "IMPORTERROR" in upper -> LogLevel.ERR
+                                        "WARN" in upper -> LogLevel.WARN
+                                        else -> LogLevel.INFO
+                                    }
+                                    appendExternalLog(lvl, line)
+                                }
+                            }
+                        }
+                    }
+                } else if (!warnedNoLog && System.currentTimeMillis() - startedAt > 5_000L) {
+                    warnedNoLog = true
+                    appendExternalLog(
+                        LogLevel.WARN,
+                        "⚠ Termux ещё не записал лог. Убедитесь, что в Termux включён allow-external-apps=true (кнопка «Настроить Termux» в Терминале)."
+                    )
+                }
+
+                if (exitCode != null) break
+                delay(500)
+            }
+
+            if (stopRequestedByUser) break
+
+            val finalCode = exitCode ?: 0
+            appendExternalLog(
+                if (finalCode == 0) LogLevel.INFO else LogLevel.ERR,
+                "■ Termux-скрипт завершился с кодом $finalCode"
+            )
+
+            if (finalCode == 0 || !bot.autoRestart || attempt >= currentMaxRetries) {
+                _runtimeState.value = _runtimeState.value.copy(
+                    state = if (finalCode == 0) BotRunState.STOPPED else BotRunState.ERROR,
+                    startedAtMillis = 0L,
+                    lastExitCode = finalCode,
+                    statusDetail = if (finalCode == 0) "Завершён (код 0)" else "Termux: ошибка (код $finalCode)"
+                )
+                if (finalCode != 0) {
+                    recordRecentEvent("Сбой Termux: ${bot.name} (код $finalCode)", EventTone.ERROR)
+                }
+                activeTermuxPidFile = null
+                activeTermuxWorkDir = null
+                releaseWakeLock()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                break
+            }
+
+            attempt++
+            database.botProfileDao().incrementRestarts(bot.id)
+            val waitMs = backoffMs[(attempt - 1).coerceAtMost(backoffMs.lastIndex)]
             _runtimeState.value = _runtimeState.value.copy(
-                state = BotRunState.ERROR,
-                statusDetail = msg
+                state = BotRunState.RESTARTING,
+                sessionRestarts = attempt,
+                lastExitCode = finalCode,
+                statusDetail = "Перезапуск Termux через ${waitMs / 1000} с…"
             )
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            updateNotification(
+                title = getString(R.string.notification_bot_restarting_title),
+                subtitle = "${bot.name} (Termux) • попытка $attempt"
+            )
+            delay(waitMs)
         }
     }
 
     private suspend fun stopRunningProcessGracefully() {
         runnerJob?.cancel()
+        val termuxPid = activeTermuxPidFile
+        val termuxDir = activeTermuxWorkDir
+        if (!termuxPid.isNullOrBlank() && !termuxDir.isNullOrBlank()) {
+            appendExternalLog(LogLevel.INFO, "Останавливаю процесс в Termux…")
+            TermuxBridgeManager.sendTermuxCommandIntent(
+                context = applicationContext,
+                bashScript = TermuxBridgeManager.buildBotStopScript(termuxPid),
+                workingDir = termuxDir,
+                background = true
+            )
+            activeTermuxPidFile = null
+            activeTermuxWorkDir = null
+            delay(600)
+        }
         if (pythonManager.isBotRunning()) {
             appendExternalLog(LogLevel.INFO, "Отправка сигнала мягкой остановки…")
             pythonManager.requestGracefulStop()
